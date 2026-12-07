@@ -3,10 +3,10 @@
 #
 #   layout.sh setup   <id>...                                  first run: move these widgets into the folder
 #   layout.sh absorb  <id> [index] [--entry-env]               bar -> folder (index -1 = end)
-#   layout.sh release <id> [anchor-id] [before|after] [nth] [--from <i>]
+#   layout.sh release <id> [anchor-id] [before|after] [nth] [--from <i>] [--entry-env]
 #                                                              folder -> bar, next to anchor
 #                                                              (default: just before the folder icon)
-#   layout.sh reorder <id> <index> [--from <i>]                move a tile inside the folder
+#   layout.sh reorder <id> <index> [--from <i>] [--entry-env]  move a tile inside the folder
 #   layout.sh release-all                                      put every widget back on the bar (before uninstalling)
 #
 # The folder entry lists its tiles in `widgets`. A plain id is a widget whose
@@ -22,6 +22,10 @@
 #     the id moves.
 #   - `--from <i>` names the tile by its position in `widgets`, so the right
 #     one of several instances moves; without it the first tile with the id.
+#     With `--entry-env` (release, reorder) $BAR_FOLDER_ENTRY holds the tile
+#     as the folder showed it, and the command only runs while position <i>
+#     still holds exactly that entry: a list that changed in the meantime
+#     moves nothing rather than another instance with other settings.
 #   - `release ... <nth>` lands next to the nth bar entry (from 0, in bar order)
 #     with the anchor id.
 #
@@ -74,11 +78,13 @@ HELPERS='
     if ($inline | length) > 0 then .widgetSettings = ((.widgetSettings // {}) + {($id): $inline})
     elif .widgetSettings then .widgetSettings |= del(.[$id])
     else . end;
-  # The tile to move: position $from when it holds $id, else the first $id.
-  def tile_index($id; $from):
+  # The tile to move: position $from when it holds $id (and is $tile, when
+  # the folder sent it), else the first $id.
+  def tile_index($id; $from; $tile):
     folder_widgets as $w
     | if $from == null then (first($w | to_entries[] | select(.value | entry_id == $id) | .key) // null)
-      elif $from < ($w | length) and ($w[$from] | entry_id) == $id then $from
+      elif $from < ($w | length) and ($w[$from] | entry_id) == $id
+           and ($tile == null or $w[$from] == $tile) then $from
       else null end;
   # The bar entry a tile stands for, with its settings.
   def tile_entry($host; $tile):
@@ -91,6 +97,16 @@ HELPERS='
   # only an exact duplicate of the entry goes first.
   def without_equal_entry($entry): each_section(map(select(as_object != $entry)));
 '
+
+# With --entry-env, release and reorder get the dragged tile in
+# $BAR_FOLDER_ENTRY: as stored in `widgets`, so a plain id or an object with
+# that id. It only ever narrows down which tile may move (see tile_index).
+check_sent_tile() {
+  [[ -n ${BAR_FOLDER_ENTRY:-} ]] || fail "no dragged tile in BAR_FOLDER_ENTRY"
+  [[ $from != null ]] || fail "--entry-env needs --from"
+  jq -e --arg id "$id" '(if type == "object" then (.id // "" | tostring) else tostring end) == $id' \
+    <<<"$BAR_FOLDER_ENTRY" >/dev/null 2>&1 || fail "the dragged tile is not a $id tile"
+}
 
 # Runs in a subshell, so the helper's own EXIT trap (it removes its temp file)
 # fires there and a failure here can still be reported below.
@@ -177,9 +193,11 @@ main() {
       valid_anchor "$anchor" || fail "invalid anchor: $anchor"
       [[ $side == before || $side == after ]] || fail "invalid side: $side"
       [[ $nth =~ ^[0-9]+$ ]] || fail "invalid anchor position: $nth"
+      if [[ $from_env == true ]]; then check_sent_tile; fi
       commit "$NORMALIZE | $HELPERS
         (folder_entry // {}) as \$host
-        | tile_index(\$id; \$from) as \$i
+        | (if \$from_env then (\$ENV.BAR_FOLDER_ENTRY | fromjson) else null end) as \$sent
+        | tile_index(\$id; \$from; \$sent) as \$i
         | if \$i == null then error(\"\(\$id) is not in the folder there\") else . end
         | (folder_widgets[\$i]) as \$tile
         | tile_entry(\$host; \$tile) as \$entry
@@ -199,7 +217,8 @@ main() {
               end
           end
       " --arg folder "$FOLDER_ID" --arg id "$id" --arg anchor "$anchor" --argjson nth "$nth" \
-        --argjson from "$from" --argjson after "$([[ $side == after ]] && echo true || echo false)"
+        --argjson from "$from" --argjson from_env "$from_env" \
+        --argjson after "$([[ $side == after ]] && echo true || echo false)"
       ;;
 
     release-all)
@@ -226,13 +245,16 @@ main() {
       index=$2
       valid_id "$id" || fail "invalid id: $id"
       [[ $index =~ ^[0-9]+$ ]] || fail "invalid index: $index"
+      if [[ $from_env == true ]]; then check_sent_tile; fi
       commit "$NORMALIZE | $HELPERS
-        tile_index(\$id; \$from) as \$i
+        (if \$from_env then (\$ENV.BAR_FOLDER_ENTRY | fromjson) else null end) as \$sent
+        | tile_index(\$id; \$from; \$sent) as \$i
         | if \$i == null then error(\"\(\$id) is not in the folder there\") else . end
         | folder_update(
             (.widgets // []) as \$w
             | .widgets = ((\$w | del(.[\$i])) | insert_at(\$w[\$i]; \$index)))
-      " --arg folder "$FOLDER_ID" --arg id "$id" --argjson index "$index" --argjson from "$from"
+      " --arg folder "$FOLDER_ID" --arg id "$id" --argjson index "$index" --argjson from "$from" \
+        --argjson from_env "$from_env"
       ;;
 
     *)

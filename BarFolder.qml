@@ -4,6 +4,7 @@ import Quickshell.Io
 import qs.Ui
 import qs.Commons
 import qs.Commons as Commons
+import "lib/FolderModel.js" as FolderModel
 
 // Bar Folder: a simple folder for bar icons. One icon on the bar; its panel
 // shows a tile per widget inside. Clicking a tile opens that widget's own
@@ -16,7 +17,8 @@ import qs.Commons as Commons
 //
 // shell.json entry:
 //   { "id": "io.github.arikisonfire.bar-folder",
-//     "widgets": ["omarchy.bluetooth", ...],      // order = tile order
+//     "widgets": ["omarchy.bluetooth", ...],      // order = tile order; a further
+//                                                 // instance of a widget is {"id": ..., ...}
 //     "labels": { "<id>": "Tile title" },         // optional
 //     "icons": { "<id>": "<glyph>" },             // optional, used when the widget draws no glyph
 //     "columns": 2,                                // optional
@@ -43,46 +45,40 @@ Panel {
 
   readonly property bool configured: root.settings !== null && root.settings !== undefined
     && root.settings.widgets !== undefined && root.settings.widgets !== null
-  // The tiles, in order. A plain id keeps its inline bar settings in
-  // widgetSettings[id] (as before 1.2.0); a widget that came in again (one tray
-  // widget per tray app, say) is an object like a bar entry, {id, ...settings}.
-  // Tiles are addressed by position, so several of one widget stay apart.
-  readonly property var folderItems: {
-    // Settings arrays arrive as QML lists, which Array.isArray rejects.
-    var value = root.setting("widgets", [])
-    var items = []
-    if (value && typeof value !== "string" && value.length !== undefined) {
-      for (var i = 0; i < value.length; i++) {
-        var element = value[i]
-        if (element && typeof element === "object") {
-          var settings = JSON.parse(JSON.stringify(element))
-          var id = String(settings.id || "")
-          delete settings.id
-          items.push({ id: id, own: true, settings: settings })
-        } else {
-          items.push({ id: String(element), own: false, settings: null })
-        }
-      }
-    }
-    return items
-  }
-  readonly property var widgetIds: folderItems.map(function(item) { return item.id })
+  // Every entry of `widgets`, in order, under a key it keeps while it moves
+  // about the folder or its settings change (lib/FolderModel.js). A plain id
+  // keeps its inline bar settings in widgetSettings[id] (as before 1.2.0); a
+  // widget that came in again (one tray widget per tray app, say) is an
+  // object like a bar entry, {id, ...settings}. The widget behind a tile
+  // reads and saves its settings under the tile's key, never by position, so
+  // it keeps to its own entry however the list changes under it.
+  property var keyMemo: ({})
+  readonly property var folderItems: FolderModel.folderItems(root.setting("widgets", []), root.keyMemo)
+  // The tiles' keys and ids, in order: it changes when tiles come, go or
+  // move, not when a widget's settings change.
+  readonly property string tileShape: JSON.stringify(root.folderItems.map(function(item) { return { key: item.key, id: item.id } }))
+  // The ids to resolve, each once and sorted, so a reorder leaves it as is.
+  readonly property string idSet: FolderModel.idSet(root.folderItems)
 
-  // The inline bar settings of the tile at `index`.
-  function settingsAt(index) {
-    var item = root.folderItems[index]
-    if (!item) return ({})
-    if (item.own) return item.settings
-    return root.widgetSettings && root.widgetSettings[item.id] ? root.widgetSettings[item.id] : ({})
+  // The inline bar settings of the tile under `key`; null once it has left.
+  function settingsFor(key) {
+    return FolderModel.settingsFor(root.folderItems, root.widgetSettings, key)
   }
   readonly property var labels: root.setting("labels", ({}))
   readonly property var icons: root.setting("icons", ({}))
   readonly property var widgetSettings: root.setting("widgetSettings", ({}))
   readonly property int columns: Math.max(1, Math.min(4, Math.round(Number(root.setting("columns", 2)) || 2)))
 
-  property var resolved: []
-  property string resolvedKey: ""
-  property string resolvingKey: ""
+  // What resolve-widgets.sh found for each id, from the last run that ended
+  // while its ids were still the folder's (resolutionSet).
+  property var resolution: ({})
+  property string resolutionSet: ""
+  property string resolvingSet: ""
+  // The tiles in order, each under its key, with its id's record.
+  readonly property var tiles: FolderModel.tiles(JSON.parse(root.tileShape), root.resolution)
+  readonly property var tileKeys: root.tiles.map(function(tile) { return tile.key })
+  // What each hosted widget is built from, in a fixed order (hosts below).
+  readonly property var hostSpecs: FolderModel.hostSpecs(root.tiles)
   // Our own service (FolderService.qml), which runs the services of the
   // plugins inside the folder. The shell creates it once for all bars.
   readonly property var folderService: root.bar && root.bar.shell
@@ -94,25 +90,42 @@ Panel {
   readonly property int tileHeight: Style.space(58)
   readonly property int tileGap: Style.space(8)
 
-  function hostAt(index) {
-    return hosts.itemAt(index)
-  }
+  // Hosted widgets are found by their tile's key. hostsRevision counts the
+  // hosts coming and going, for bindings that look one up.
+  property int hostsRevision: 0
 
-  function hostFor(id) {
+  function hostByKey(key) {
     for (var i = 0; i < hosts.count; i++) {
       var host = hosts.itemAt(i)
-      if (host && host.widgetId === id) return host
+      if (host && host.widgetKey === key) return host
     }
-    for (var j = 0; j < hosts.count; j++) {
-      var clone = hosts.itemAt(j)
-      if (clone && clone.pluginId === id) return clone
-    }
+    return null
+  }
+
+  function tileFor(key) {
+    var list = root.tiles
+    for (var i = 0; i < list.length; i++) if (list[i].key === key) return list[i]
+    return null
+  }
+
+  function tilePosition(key) {
+    var list = root.tiles
+    for (var i = 0; i < list.length; i++) if (list[i].key === key) return i
+    return -1
+  }
+
+  // The widget of the first tile, in folder order, with this widget or
+  // plugin id.
+  function hostFor(id) {
+    var list = root.tiles
+    for (var i = 0; i < list.length; i++) if (list[i].id === id) return root.hostByKey(list[i].key)
+    for (var j = 0; j < list.length; j++) if (list[j].pluginId === id) return root.hostByKey(list[j].key)
     return null
   }
 
   function syncServices() {
     if (root.folderService && typeof root.folderService.sync === "function")
-      root.folderService.sync(root.resolved)
+      root.folderService.sync(root.tiles)
   }
 
   // The first line of a widget's tooltip, without a leading "<title> · ".
@@ -128,48 +141,35 @@ Panel {
     return line
   }
 
-  // A widget list that changes while the resolver still runs is resolved
-  // again when that run ends (onStreamFinished), so the tiles never stay on
-  // the older list.
+  // The ids go to the resolver each once and sorted, and the tiles take
+  // their records by id, so a reorder needs no run. A run that ends after
+  // the ids changed is dropped and the new ids are resolved
+  // (onStreamFinished).
   function resolveWidgets() {
-    var key = JSON.stringify(root.widgetIds)
-    if (key === root.resolvedKey || resolver.running) return
-    if (root.widgetIds.length === 0) {
-      root.resolvedKey = key
-      root.resolved = []
+    var set = root.idSet
+    if (set === root.resolutionSet || resolver.running) return
+    if (set === "[]") {
+      root.resolution = ({})
+      root.resolutionSet = set
       return
     }
-    root.resolvingKey = key
+    root.resolvingSet = set
     var script = String(Qt.resolvedUrl("resolve-widgets.sh")).replace(/^file:\/\//, "")
-    // The folder's widget list travels in the environment, never as
+    // The folder's widget ids travel in the environment, never as
     // arguments: other local accounts can read a process's arguments in
     // /proc, not its environment.
     resolver.command = [script]
-    resolver.environment = { BAR_FOLDER_WIDGETS: key }
+    resolver.environment = { BAR_FOLDER_WIDGETS: set }
     resolver.running = true
   }
 
   // A hosted widget saved its inline settings: into its own object when it is
-  // a further instance, else into widgetSettings[id].
-  function persistWidgetSettings(index, values) {
-    var item = root.folderItems[index]
-    if (!item) return
-    var entry = JSON.parse(JSON.stringify(root.settings || {}))
-    delete entry.id
-    var clean = {}
-    for (var key in values) if (key !== "id") clean[key] = values[key]
-    if (item.own) {
-      var widgets = entry.widgets && typeof entry.widgets !== "string" && entry.widgets.length !== undefined ? entry.widgets : []
-      if (index >= widgets.length) return
-      var replaced = { id: item.id }
-      for (var name in clean) replaced[name] = clean[name]
-      widgets[index] = replaced
-      entry.widgets = widgets
-    } else {
-      var nested = entry.widgetSettings && typeof entry.widgetSettings === "object" ? entry.widgetSettings : {}
-      nested[item.id] = clean
-      entry.widgetSettings = nested
-    }
+  // a further instance, else into widgetSettings[id]. The tile is found by
+  // its key, so the save lands in that widget's own entry; once the tile has
+  // left the folder, the save is dropped.
+  function persistWidgetSettings(key, values) {
+    var entry = FolderModel.persistedEntry(root.settings, root.folderItems, key, values)
+    if (!entry) return
     root.settings = entry
     if (root.bar && root.bar.shell && typeof root.bar.shell.updateEntryInline === "function")
       root.bar.shell.updateEntryInline(root.moduleName, entry)
@@ -191,13 +191,14 @@ Panel {
   }
 
   function activate(index, button) {
-    var host = hostAt(index)
+    var tile = root.tiles[index]
+    var host = tile ? root.hostByKey(tile.key) : null
     if (!host) return
     host.press(button)
   }
 
   function moveCursor(dx, dy) {
-    var count = root.resolved.length
+    var count = root.tiles.length
     if (count === 0) return
     if (!root.cursorActive) {
       root.cursorActive = true
@@ -207,7 +208,8 @@ Panel {
     root.selectedIndex = Math.max(0, Math.min(count - 1, next))
   }
 
-  onWidgetIdsChanged: resolveWidgets()
+  onIdSetChanged: resolveWidgets()
+  onTilesChanged: syncServices()
   onFolderServiceChanged: syncServices()
   Component.onCompleted: {
     resolveWidgets()
@@ -428,15 +430,14 @@ Panel {
 
   // ---- tile -> bar -----------------------------------------------------------
 
-  property int tileDragIndex: -1
-  // Ids already dragged out; hidden until the layout change lands.
+  // The key of the tile being dragged, "" when none is.
+  property string tileDragKey: ""
+  // Keys of tiles already dragged out; hidden until the layout change lands
+  // (the tiles change) or, should it fail, for a few seconds.
   property var pendingOut: []
-  onResolvedChanged: {
-    pendingOut = []
-    syncServices()
-  }
+  onTileShapeChanged: root.pendingOut = []
   property point tileDragPoint: Qt.point(0, 0)
-  // null | { kind: "tile", index } | { kind: "bar", anchor, after, x, y, length } | { kind: "outside" }
+  // null | { kind: "tile", key } | { kind: "bar", anchor, after, x, y, length } | { kind: "outside" }
   property var tileDropTarget: null
 
   function barGeometry() {
@@ -531,8 +532,8 @@ Panel {
     return best
   }
 
-  function beginTileDrag(index) {
-    root.tileDragIndex = index
+  function beginTileDrag(key) {
+    root.tileDragKey = key
     root.tileDropTarget = null
     root.collectBarSlots()
   }
@@ -546,8 +547,8 @@ Panel {
     }
     var inGrid = grid.mapFromItem(null, scene.x, scene.y)
     var child = grid.childAt(inGrid.x, inGrid.y)
-    if (child && ("index" in child) && child.index !== undefined) {
-      root.tileDropTarget = { kind: "tile", index: child.index }
+    if (child && ("tileKey" in child) && child.tileKey) {
+      root.tileDropTarget = { kind: "tile", key: child.tileKey }
       return
     }
     var inCard = keyCatcher.mapFromItem(null, scene.x, scene.y)
@@ -558,35 +559,38 @@ Panel {
   }
 
   function finishTileDrag() {
-    var index = root.tileDragIndex
+    var key = root.tileDragKey
     var target = root.tileDropTarget
-    root.tileDragIndex = -1
+    root.tileDragKey = ""
     root.tileDropTarget = null
-    if (index < 0 || index >= root.resolved.length || !target) return
-    var id = String(root.resolved[index].id)
-    // Tiles are named by position (--from), so the dragged one of several
-    // instances of a widget moves; layout.sh checks it still holds `id`.
-    var from = ["--from", String(index)]
+    var item = FolderModel.itemFor(root.folderItems, key)
+    if (!item || !target) return
+    // The dragged entry is named by its place in `widgets` (--from) and
+    // travels itself in the environment (BAR_FOLDER_ENTRY), so layout.sh
+    // moves that very entry, or nothing should the list have changed before
+    // it runs. Several instances of a widget stay apart this way.
+    var from = ["--from", String(item.index), "--entry-env"]
+    var environment = { BAR_FOLDER_ENTRY: JSON.stringify(item.entry) }
 
     if (target.kind === "tile") {
-      if (target.index !== index) root.runLayout(["reorder", id, String(target.index)].concat(from))
+      var onto = FolderModel.itemFor(root.folderItems, target.key)
+      if (onto && onto.key !== key) root.runLayout(["reorder", item.id, String(onto.index)].concat(from), environment)
       return
     }
-    root.pendingOut = root.pendingOut.concat([index])
+    root.pendingOut = root.pendingOut.concat([key])
     pendingOutReset.restart()
     if (target.kind === "bar") {
-      var args = ["release", id, target.anchor, target.after ? "after" : "before"]
+      var args = ["release", item.id, target.anchor, target.after ? "after" : "before"]
       if (target.nth >= 0) args.push(String(target.nth))
-      root.runLayout(args.concat(from))
+      root.runLayout(args.concat(from), environment)
     } else {
-      root.runLayout(["release", id].concat(from))
+      root.runLayout(["release", item.id].concat(from), environment)
     }
-    if (root.resolved.length <= 1) root.close()
+    if (root.tiles.length <= 1) root.close()
   }
 
-  // A tile dragged out stays hidden (by position) until the new layout
-  // arrives; should layout.sh fail (it says so in a notification), show it
-  // again.
+  // A tile dragged out stays hidden (by key) until the new layout arrives;
+  // should layout.sh fail (it says so in a notification), show it again.
   Timer {
     id: pendingOutReset
     interval: 5000
@@ -594,7 +598,7 @@ Panel {
   }
 
   function cancelTileDrag() {
-    root.tileDragIndex = -1
+    root.tileDragKey = ""
     root.tileDropTarget = null
   }
 
@@ -605,7 +609,7 @@ Panel {
       if (host) host.refresh()
     }
     root.cursorActive = false
-    root.selectedIndex = Math.max(0, Math.min(root.selectedIndex, root.resolved.length - 1))
+    root.selectedIndex = Math.max(0, Math.min(root.selectedIndex, root.tiles.length - 1))
   }
 
   Process {
@@ -613,19 +617,23 @@ Panel {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        var key = root.resolvingKey
-        root.resolvingKey = ""
-        var list = []
+        var set = root.resolvingSet
+        root.resolvingSet = ""
+        var answer = null
         try {
-          var parsed = JSON.parse(String(text || "[]"))
-          list = Array.isArray(parsed) ? parsed : []
+          answer = JSON.parse(String(text || ""))
         } catch (e) {
           console.warn("Bar Folder: could not resolve widgets:", e)
         }
-        root.resolved = list
-        root.resolvedKey = key
-        // The widget list changed while this run was busy: resolve it again.
-        if (key !== JSON.stringify(root.widgetIds)) Qt.callLater(root.resolveWidgets)
+        // A run for ids that changed while it was busy is dropped
+        // (FolderModel.finishRun), and the current ids are resolved.
+        var found = FolderModel.finishRun(set, root.idSet, answer)
+        if (!found) {
+          Qt.callLater(root.resolveWidgets)
+          return
+        }
+        root.resolution = found
+        root.resolutionSet = set
       }
     }
   }
@@ -756,24 +764,31 @@ Panel {
     height: button.height
     clip: true
 
+    // One widget per tile, under the tile's key, in a fixed order: a reorder
+    // or a change of settings keeps every widget, a tile that comes or goes
+    // adds or removes only its own.
     Repeater {
       id: hosts
-      model: root.resolved
+      model: ScriptModel { values: root.hostSpecs }
+      onItemAdded: root.hostsRevision++
+      onItemRemoved: root.hostsRevision++
 
       delegate: HostedWidget {
         id: hosted
-        required property var modelData
-        required property int index
+        // [key, id, plugin, entry point, built-in] (FolderModel.hostSpecs)
+        required property string modelData
+        readonly property var spec: JSON.parse(modelData)
         anchors.fill: parent
-        widgetId: String(modelData.id)
-        pluginId: String(modelData.pluginId || modelData.id)
+        widgetKey: String(spec[0])
+        widgetId: String(spec[1])
+        pluginId: String(spec[2] || spec[1])
         folderService: root.folderService
-        source: String(modelData.url || "")
-        builtin: modelData.builtin === true
+        source: String(spec[3] || "")
+        builtin: spec[4] === true
         realBar: root.bar
         showing: root.opened
-        widgetSettings: root.settingsAt(hosted.index)
-        onSettingsPersisted: function(id, values) { root.persistWidgetSettings(hosted.index, values) }
+        widgetSettings: root.settingsFor(hosted.widgetKey)
+        onSettingsPersisted: function(id, values) { root.persistWidgetSettings(hosted.widgetKey, values) }
         onCloseFolderRequested: root.close()
       }
     }
@@ -863,7 +878,7 @@ Panel {
         }
 
         Text {
-          visible: root.configured && root.resolved.length === 0
+          visible: root.configured && root.tiles.length === 0
           width: parent.width
           wrapMode: Text.WordWrap
           text: "The folder is empty. Drag an icon from the bar onto the folder icon to add it."
@@ -880,37 +895,40 @@ Panel {
           spacing: root.tileGap
 
           Repeater {
-            model: root.resolved
+            model: root.tileKeys
 
             delegate: Rectangle {
               id: tile
 
-              required property var modelData
+              // The tile's key; `index` is its place among the tiles.
+              required property string modelData
               required property int index
+              readonly property string tileKey: modelData
+              readonly property var info: root.tileFor(tile.tileKey)
 
-              readonly property var host: { hosts.count; return hosts.itemAt(tile.index) }
+              readonly property var host: { root.hostsRevision; return root.hostByKey(tile.tileKey) }
               readonly property bool failed: !host || host.failed
               readonly property bool highlighted: mouse.containsMouse
                 || (root.cursorActive && root.selectedIndex === tile.index)
               readonly property bool lit: !!host && (host.active || host.opened)
               readonly property bool dimmed: !tile.failed && host.dimmed && !tile.lit
-              readonly property string title: root.titleFor(modelData, tile.host)
+              readonly property string title: root.titleFor(tile.info, tile.host)
               readonly property string status: tile.failed ? "Failed to load" : root.statusLine(host.status, tile.title)
 
-              readonly property bool dragged: root.tileDragIndex === tile.index
+              readonly property bool dragged: root.tileDragKey === tile.tileKey
               readonly property bool dropTarget: !!root.tileDropTarget && root.tileDropTarget.kind === "tile"
-                && root.tileDropTarget.index === tile.index && root.tileDragIndex !== tile.index
+                && root.tileDropTarget.key === tile.tileKey && root.tileDragKey !== tile.tileKey
               // The dragged tile takes this tile's place: it lands after it
               // when it comes from further back, before it otherwise.
-              readonly property bool dropAfter: tile.dropTarget && root.tileDragIndex < tile.index
+              readonly property bool dropAfter: tile.dropTarget && root.tilePosition(root.tileDragKey) < tile.index
 
-              visible: root.pendingOut.indexOf(tile.index) === -1
+              visible: root.pendingOut.indexOf(tile.tileKey) === -1
               width: root.tileWidth
               height: root.tileHeight
               clip: true
               radius: Style.cornerRadius
               opacity: tile.dragged ? 0.35 : 1
-              color: Util.alpha(Commons.Color.popups.text, tile.highlighted && root.tileDragIndex < 0 ? 0.13 : 0.06)
+              color: Util.alpha(Commons.Color.popups.text, tile.highlighted && root.tileDragKey === "" ? 0.13 : 0.06)
               border.width: root.cursorActive && root.selectedIndex === tile.index ? Math.max(1, Style.space(1)) : 0
               border.color: Commons.Color.accent
 
@@ -944,7 +962,7 @@ Panel {
                   anchors.fill: parent
                   host: tile.host
                   failed: tile.failed
-                  override: root.icons && root.icons[tile.modelData.id] ? String(root.icons[tile.modelData.id]) : ""
+                  override: tile.info && root.icons && root.icons[tile.info.id] ? String(root.icons[tile.info.id]) : ""
                   glyphColor: tile.failed ? Commons.Color.urgent : (tile.lit ? Commons.Color.popups.background : Commons.Color.popups.text)
                   glyphSize: Style.font.iconLarge
                   opacity: tile.dimmed ? 0.45 : 1
@@ -1011,7 +1029,7 @@ Panel {
                   if (!(event.buttons & Qt.LeftButton)) return
                   if (!dragging && Math.abs(event.x - pressX) + Math.abs(event.y - pressY) >= Style.space(8)) {
                     dragging = true
-                    root.beginTileDrag(tile.index)
+                    root.beginTileDrag(tile.tileKey)
                   }
                   if (dragging) root.updateTileDrag(mouse.mapToItem(null, event.x, event.y))
                 }
@@ -1030,7 +1048,7 @@ Panel {
                     justDragged = false
                     return
                   }
-                  root.activate(tile.index, event.button)
+                  if (tile.host) tile.host.press(event.button)
                 }
                 onWheel: function(event) { if (tile.host) tile.host.wheel(event.angleDelta.y) }
               }
@@ -1041,13 +1059,13 @@ Panel {
         // Hint under the tiles.
         Text {
           width: parent.width
-          visible: root.configured && root.resolved.length > 0
+          visible: root.configured && root.tiles.length > 0
           horizontalAlignment: Text.AlignHCenter
           elide: Text.ElideRight
           text: {
-            if (root.tileDragIndex < 0) return "Drag tiles to reorder or out to the bar"
+            if (root.tileDragKey === "") return "Drag tiles to reorder or out to the bar"
             var target = root.tileDropTarget
-            if (target && target.kind === "tile") return target.index === root.tileDragIndex ? "Drop on another tile to move it there" : "Drop to move it here"
+            if (target && target.kind === "tile") return target.key === root.tileDragKey ? "Drop on another tile to move it there" : "Drop to move it here"
             if (target && (target.kind === "bar" || target.kind === "outside")) return "Drop to put it back on the bar"
             return "Drop on a tile to move it there, or on the bar to take it out"
           }
@@ -1063,7 +1081,7 @@ Panel {
         readonly property var target: root.tileDropTarget
         readonly property point at: target && target.kind === "bar"
           ? keyCatcher.mapFromItem(null, target.x, target.y) : Qt.point(0, 0)
-        visible: root.tileDragIndex >= 0 && !!target && target.kind === "bar"
+        visible: root.tileDragKey !== "" && !!target && target.kind === "bar"
         z: 100
         color: Commons.Color.accent
         width: target && target.vertical ? target.length : Math.max(2, Style.space(2))
@@ -1076,8 +1094,8 @@ Panel {
       // Drag ghost.
       Rectangle {
         readonly property point at: keyCatcher.mapFromItem(null, root.tileDragPoint.x, root.tileDragPoint.y)
-        readonly property var item: root.tileDragIndex >= 0 ? root.resolved[root.tileDragIndex] : null
-        readonly property var host: root.tileDragIndex >= 0 ? hosts.itemAt(root.tileDragIndex) : null
+        readonly property var item: root.tileDragKey !== "" ? root.tileFor(root.tileDragKey) : null
+        readonly property var host: { root.hostsRevision; return root.tileDragKey !== "" ? root.hostByKey(root.tileDragKey) : null }
         readonly property bool leaving: !!root.tileDropTarget && root.tileDropTarget.kind !== "tile"
         visible: !!item
         z: 101

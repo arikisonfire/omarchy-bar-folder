@@ -15,6 +15,9 @@ Item {
   id: root
 
   required property string widgetId
+  // The folder tile this widget stands for. Bar Folder hands it the settings
+  // stored under that key and saves what it persists there, never by position.
+  required property string widgetKey
   // The plugin that implements the widget; differs from widgetId when an
   // enabled local clone stands in for a built-in.
   property string pluginId: widgetId
@@ -23,6 +26,7 @@ Item {
   // The folder's own bar facade; popout coordination goes through it so
   // opening a hosted popup closes the folder panel and vice versa.
   property var realBar: null
+  // null once the tile has left the folder: the widget keeps what it has.
   property var widgetSettings: ({})
   // Bar Folder's service, which runs the services of hosted plugins.
   property var folderService: null
@@ -429,7 +433,7 @@ Item {
       if (!target) return
       if ("bar" in target) target.bar = hostBar
       if ("moduleName" in target && !target.moduleName) target.moduleName = root.widgetId
-      if ("settings" in target) target.settings = root.widgetSettings
+      if ("settings" in target && root.widgetSettings) target.settings = root.widgetSettings
     }
   }
 

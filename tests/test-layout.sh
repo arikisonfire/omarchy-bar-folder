@@ -117,6 +117,25 @@ fixture_b() {
 EOF
 }
 
+# Several instances of one widget in the folder, each with its own settings.
+CLOUD='{"id":"example.tray","items":["cloud"],"note":"'"$CANARY"'"}'
+fixture_d() {
+  write_config <<EOF
+{
+  "bar": {
+    "layout": {
+      "right": [
+        {"id": "omarchy.audio"},
+        {"id": "$FOLDER", "widgets": ["example.plugins", $CLOUD, {"id": "example.tray", "items": ["vault"]}, "example.tray"],
+         "widgetSettings": {"example.tray": {"items": ["dictation"]}}},
+        {"id": "omarchy.clock"}
+      ]
+    }
+  }
+}
+EOF
+}
+
 # First run: a default widget with inline settings sits in centerBegin.
 fixture_c() {
   write_config <<EOF
@@ -181,6 +200,44 @@ before=$(hash_cfg)
 run release omarchy.clock
 check "a widget that is not in the folder is refused" "$(refused $?)" yes
 check "shell.json unchanged" "$(hash_cfg)" "$before"
+
+echo "== a dragged tile only moves while its place still holds it (--entry-env)"
+fixture_d
+BAR_FOLDER_ENTRY='{"id":"example.tray","items":["vault"]}' run reorder example.tray 0 --from 2 --entry-env
+check "exit 0" "$?" 0
+check "the vault instance is first" "$(q "$(in_folder right) | [.widgets[] | if type == \"object\" then .items[0] else . end]")" '["vault","example.plugins","cloud","example.tray"]'
+before=$(hash_cfg)
+BAR_FOLDER_ENTRY='{"id":"example.tray","items":["vault"]}' run reorder example.tray 3 --from 2 --entry-env
+check "a place now holding another instance is refused" "$(refused $?)" yes
+check "shell.json unchanged" "$(hash_cfg)" "$before"
+check "failure notice shown" "$(notified)" yes
+reset_logs
+BAR_FOLDER_ENTRY='{"note":"'"$CANARY"'","items":["cloud"],"id":"example.tray"}' run release example.tray omarchy.clock before --from 2 --entry-env
+check "exit 0 (keys in another order)" "$?" 0
+check "the cloud instance is back on the bar with its settings" "$(q '[.bar.layout.right[] | [.id, (.items // [])[0]]]')" "[[\"omarchy.audio\",null],[\"$FOLDER\",null],[\"example.tray\",\"cloud\"],[\"omarchy.clock\",null]]"
+check "its note came along" "$(q '.bar.layout.right[] | select(.id == "example.tray") | .note')" "\"$CANARY\""
+check "the other instances stay in the folder" "$(q "$(in_folder right) | [.widgets[] | if type == \"object\" then .items[0] else . end]")" '["vault","example.plugins","example.tray"]'
+check "canary in no argv and no log" "$(leaked)" 0
+BAR_FOLDER_ENTRY='"example.tray"' run release example.tray --from 2 --entry-env
+check "a plain id goes back too" "$?" 0
+check "with the settings kept for it" "$(q '[.bar.layout.right[] | select(.id == "example.tray") | .items[0]]')" '["dictation","cloud"]'
+check "and nothing kept for it in the folder" "$(q "$(in_folder right) | [.widgets, (.widgetSettings // {} | has(\"example.tray\"))]")" '[[{"id":"example.tray","items":["vault"]},"example.plugins"],false]'
+
+echo "== bad dragged tiles change nothing"
+fixture_d
+before=$(hash_cfg)
+BAR_FOLDER_ENTRY='"example.plugins"' run release example.tray --from 1 --entry-env
+check "a tile of another widget is refused" "$(refused $?)" yes
+BAR_FOLDER_ENTRY='{"id":"example.tray","items":["vault"]}' run release example.tray --from 1 --entry-env
+check "another instance's settings are refused" "$(refused $?)" yes
+BAR_FOLDER_ENTRY='not json' run reorder example.tray 0 --from 1 --entry-env
+check "invalid JSON is refused" "$(refused $?)" yes
+BAR_FOLDER_ENTRY="$CLOUD" run release example.tray --entry-env
+check "a tile without its place is refused" "$(refused $?)" yes
+env -u BAR_FOLDER_ENTRY "$LAYOUT" reorder example.tray 0 --from 1 --entry-env >/dev/null 2>&1
+check "the flag without a tile is refused" "$(refused $?)" yes
+check "shell.json unchanged" "$(hash_cfg)" "$before"
+check "canary never logged" "$(grep -c -- "$CANARY" "$T/logger.log" 2>/dev/null || true)" 0
 
 echo "== bad dragged entries change nothing"
 fixture_a
