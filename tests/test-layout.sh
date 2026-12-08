@@ -6,9 +6,9 @@
 # Usage: tests/test-layout.sh [path/to/omarchy-shell-config]
 #
 # jq, notify-send, logger and omarchy-shell are replaced by shims that record
-# their arguments (logger also its input), so a canary in a dragged entry can
-# be checked against everything other local accounts could read in
-# /proc/<pid>/cmdline.
+# their arguments (logger also its input), so a canary in a dragged entry or
+# in saved settings can be checked against everything other local accounts
+# could read in /proc/<pid>/cmdline.
 set -u
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -61,7 +61,8 @@ run() { "$LAYOUT" "$@" >/dev/null 2>&1; local rc=$?; sleep 0.2; return $rc; }
 reset_logs() { rm -f "$T/argv.log" "$T/notify-send.log" "$T/logger.log" "$T/omarchy-shell.log"; }
 leaked() { cat "$T/argv.log" "$T/logger.log" 2>/dev/null | tr '\0' '\n' | grep -c -- "$CANARY"; }
 notified() { if [[ -s $T/notify-send.log ]]; then echo yes; else echo no; fi; }
-stray_tmp() { find "$HOME/.config/omarchy" -maxdepth 1 -name 'tmp.*' | wc -l; }
+# Temp files of the helper (Omarchy 4.5: tmp.*, 4.6: shell.json.*) and of bash.
+stray_tmp() { find "$HOME/.config/omarchy" -maxdepth 1 \( -name 'tmp.*' -o -name 'shell.json.*' -o -name 'sh-thd*' \) | wc -l; }
 in_folder() { echo ".bar.layout.$1[] | select(.id == \"$FOLDER\")"; }
 TRAY='[.bar.layout.right[] | select(.id == "example.tray") | (.items // ["*"])[0]]'
 DRAGGED='{"id":"example.tray","items":["dictation"],"note":"'"$CANARY"'"}'
@@ -340,6 +341,208 @@ EOF
  wait)
 check "all three in the folder" "$(q "$(in_folder right) | .widgets | sort")" '["example.one","example.three","example.two"]'
 check "none left on the bar" "$(q '[.bar.layout.right[] | .id]')" "[\"$FOLDER\"]"
+
+# A widget inside the folder saves its settings the way Bar Folder sends them:
+# the tile, the settings it started from and the new ones on stdin, the tile's
+# place in `widgets` as --from.
+payload() { printf '{"tile":%s,"expected":%s,"values":%s}' "$1" "$2" "$3"; }
+save() {
+  printf '%s' "$3" | "$LAYOUT" settings "$1" --from "$2" >/dev/null 2>&1
+  local rc=$?
+  sleep 0.2
+  return $rc
+}
+# How often a widget id is on the bar and in the folder together.
+count_id() {
+  q "[(.bar.layout[] | arrays | .[] | if type == \"object\" then .id else . end),
+      (.bar.layout[] | arrays | .[] | select(type == \"object\" and .id == \"$FOLDER\") | (.widgets // [])[]
+        | if type == \"object\" then .id else . end)] | map(select(. == \"$1\")) | length"
+}
+journal() { grep -c -- "$1" "$T/logger.log" 2>/dev/null || true; }
+reloaded() { if [[ -s $T/omarchy-shell.log ]]; then echo yes; else echo no; fi; }
+VAULT='{"id":"example.tray","items":["vault"]}'
+SAVED='{"items":["dictation","vpn"],"note":"'"$CANARY"'"}'
+
+echo "== settings: a widget saves into its own tile only (plain id)"
+fixture_d
+save example.tray 3 "$(payload '"example.tray"' '{"items":["dictation"]}' "$SAVED")"
+check "exit 0" "$?" 0
+check "its settings are saved" "$(q "$(in_folder right) | .widgetSettings[\"example.tray\"]")" "$SAVED"
+check "the tiles stay as they were" "$(q "$(in_folder right) | .widgets")" "[\"example.plugins\",$CLOUD,$VAULT,\"example.tray\"]"
+check "the bar stays as it was" "$(q '[.bar.layout.right[] | .id]')" "[\"omarchy.audio\",\"$FOLDER\",\"omarchy.clock\"]"
+check "canary in no argv and no log" "$(leaked)" 0
+check "no notification" "$(notified)" no
+check "the shell is asked to reload" "$(reloaded)" yes
+check "no temp files left" "$(stray_tmp)" 0
+
+echo "== settings: a further instance saves into its own object"
+reset_logs
+save example.tray 1 "$(payload "$CLOUD" '{"items":["cloud"],"note":"'"$CANARY"'"}' '{"items":["cloud","sync"],"note":"'"$CANARY"'"}')"
+check "exit 0" "$?" 0
+check "its object holds the new settings" "$(q "$(in_folder right) | .widgets[1]")" '{"id":"example.tray","items":["cloud","sync"],"note":"'"$CANARY"'"}'
+check "the other instances keep theirs" "$(q "$(in_folder right) | [.widgets[2], .widgetSettings[\"example.tray\"]]")" "[$VAULT,$SAVED]"
+check "canary in no argv and no log" "$(leaked)" 0
+
+echo "== settings: a save finds its tile after the tiles moved"
+run reorder example.tray 0 --from 2
+reset_logs
+save example.tray 2 "$(payload "$VAULT" '{"items":["vault"]}' '{"items":["vault","keys"]}')"
+check "exit 0" "$?" 0
+check "it lands in the moved tile" "$(q "$(in_folder right) | .widgets[0]")" '{"id":"example.tray","items":["vault","keys"]}'
+check "the tile now at its old place keeps its settings" "$(q "$(in_folder right) | .widgets[2].items")" '["cloud","sync"]'
+
+echo "== settings: a save after its tile went back to the bar changes nothing"
+# A widget's save that overlaps a release must not put the released tile back
+# into the folder next to its bar copy.
+fixture_b
+BAR_FOLDER_ENTRY='"omarchy.network"' run release omarchy.network omarchy.weather before --from 0 --entry-env
+check "the release: exit 0" "$?" 0
+before=$(hash_cfg)
+reset_logs
+save omarchy.network 0 "$(payload '"omarchy.network"' '{"showName":true}' '{"showName":false,"note":"'"$CANARY"'"}')"
+check "the save is left out (exit 75)" "$?" 75
+check "shell.json unchanged" "$(hash_cfg)" "$before"
+check "the widget is there once, on the bar" "$(count_id omarchy.network)/$(q '[.bar.layout.centerBegin[] | .id] | index("omarchy.network") != null')" 1/true
+check "with the settings it took along" "$(q '.bar.layout.centerBegin[] | select(.id == "omarchy.network") | .showName')" true
+check "no notification for it" "$(notified)" no
+check "the journal says why, without the settings" "$(journal 'no longer in the folder')/$(leaked)" 1/0
+fixture_d
+BAR_FOLDER_ENTRY="$CLOUD" run release example.tray --from 1 --entry-env
+before=$(hash_cfg)
+save example.tray 1 "$(payload "$CLOUD" '{"items":["cloud"],"note":"'"$CANARY"'"}' '{"items":["cloud","late"]}')"
+check "a further instance: left out too (exit 75)" "$?" 75
+check "shell.json unchanged" "$(hash_cfg)" "$before"
+check "the instance is on the bar once and out of the folder" "$(q '[.bar.layout.right[] | select(.id == "example.tray") | .items[0]]')/$(q "$(in_folder right) | [.widgets[] | objects | .items[0]]")" '["cloud"]/["vault"]'
+
+echo "== settings: a save before the release travels along with the tile"
+fixture_b
+save omarchy.network 0 "$(payload '"omarchy.network"' '{"showName":true}' '{"showName":false}')"
+check "the save: exit 0" "$?" 0
+BAR_FOLDER_ENTRY='"omarchy.network"' run release omarchy.network omarchy.weather before --from 0 --entry-env
+check "the release: exit 0" "$?" 0
+check "the bar copy has the saved settings" "$(q '.bar.layout.centerBegin[] | select(.id == "omarchy.network") | .showName')" false
+check "the widget is there once" "$(count_id omarchy.network)" 1
+
+echo "== settings: a save and a release at the same time never leave two copies"
+twice=0
+inside=0
+for _ in 1 2 3 4 5 6 7 8; do
+  fixture_b
+  (BAR_FOLDER_ENTRY='"omarchy.network"' "$LAYOUT" release omarchy.network omarchy.weather before --from 0 --entry-env >/dev/null 2>&1 &
+   payload '"omarchy.network"' '{"showName":true}' '{"showName":false}' | "$LAYOUT" settings omarchy.network --from 0 >/dev/null 2>&1 &
+   wait)
+  [[ $(count_id omarchy.network) == 1 ]] || twice=$((twice + 1))
+  [[ $(q "$(in_folder centerEnd) | .widgets | index(\"omarchy.network\")") == null ]] || inside=$((inside + 1))
+done
+check "never two copies in 8 rounds" "$twice" 0
+check "never left in the folder" "$inside" 0
+
+echo "== settings: a save whose settings changed meanwhile changes nothing"
+fixture_b
+before=$(hash_cfg)
+save omarchy.network 0 "$(payload '"omarchy.network"' '{"showName":false}' '{"showName":false,"compact":true}')"
+check "left out (exit 75)" "$?" 75
+check "shell.json unchanged" "$(hash_cfg)" "$before"
+check "no notification" "$(notified)" no
+check "the journal says why" "$(journal 'changed in shell.json meanwhile')" 1
+
+echo "== settings: a save of what is stored already writes nothing"
+fixture_b
+before=$(hash_cfg)
+save omarchy.network 0 "$(payload '"omarchy.network"' '{"showName":true}' '{"showName":true}')"
+check "exit 0" "$?" 0
+check "shell.json not rewritten" "$(hash_cfg)" "$before"
+check "no reload asked for" "$(reloaded)" no
+
+echo "== settings: two copies of a widget (one per monitor) save the same settings"
+fixture_d
+save example.tray 2 "$(payload "$VAULT" '{"items":["vault"]}' '{"items":["vault","keys"]}')"
+first=$?
+save example.tray 2 "$(payload "$VAULT" '{"items":["vault"]}' '{"items":["vault","keys"]}')"
+check "both: exit 0" "$first/$?" 0/0
+check "saved once" "$(q "$(in_folder right) | [.widgets[] | objects | select(.items[0] == \"vault\")]")" '[{"id":"example.tray","items":["vault","keys"]}]'
+before=$(hash_cfg)
+save example.tray 2 "$(payload "$VAULT" '{"items":["vault"]}' '{"items":["vault","other"]}')"
+check "other settings from the old view: left out (exit 75)" "$?" 75
+check "shell.json unchanged" "$(hash_cfg)" "$before"
+
+echo "== settings: an ambiguous tile changes nothing"
+write_config <<EOF
+{"bar": {"layout": {"right": [{"id": "$FOLDER", "widgets": ["example.plugins", $VAULT, $VAULT]}]}}}
+EOF
+before=$(hash_cfg)
+save example.tray 0 "$(payload "$VAULT" '{"items":["vault"]}' '{"items":["x"]}')"
+check "two equal tiles, neither at its place: left out (exit 75)" "$?" 75
+check "shell.json unchanged" "$(hash_cfg)" "$before"
+save example.tray 2 "$(payload "$VAULT" '{"items":["vault"]}' '{"items":["x"]}')"
+check "the one at its place: exit 0" "$?" 0
+check "only that one changes" "$(q "$(in_folder right) | [.widgets[1].items[0], .widgets[2].items[0]]")" '["vault","x"]'
+
+echo "== settings: saved settings never change which widget a tile is"
+fixture_d
+save example.tray 2 "$(payload "$VAULT" '{"items":["vault"]}' '{"id":"omarchy.lock","items":["x"]}')"
+check "exit 0" "$?" 0
+check "the tile stays an example.tray tile" "$(q "$(in_folder right) | .widgets[2]")" '{"id":"example.tray","items":["x"]}'
+save example.tray 3 "$(payload '"example.tray"' '{"items":["dictation"]}' '{"id":"omarchy.lock","y":1}')"
+check "a plain tile: exit 0" "$?" 0
+check "its settings hold no id" "$(q "$(in_folder right) | [.widgets[3], .widgetSettings[\"example.tray\"]]")" '["example.tray",{"y":1}]'
+
+echo "== settings: a hand-edited widgetSettings that is no object"
+write_config <<EOF
+{"bar": {"layout": {"right": [{"id": "$FOLDER", "widgets": ["example.display"], "widgetSettings": "broken"}]}}}
+EOF
+save example.display 0 "$(payload '"example.display"' '{}' '{"scale":2}')"
+check "exit 0" "$?" 0
+check "it becomes an object with the saved settings" "$(q "$(in_folder right) | .widgetSettings")" '{"example.display":{"scale":2}}'
+
+echo "== settings: bad saves change nothing"
+fixture_d
+before=$(hash_cfg)
+GOOD=$(payload '"example.tray"' '{"items":["dictation"]}' "$SAVED")
+save example.tray 3 'not json'
+check "invalid JSON refused" "$(refused $?)" yes
+check "with a notification" "$(notified)" yes
+save example.tray 3 "$GOOD$GOOD"
+check "two payloads refused" "$(refused $?)" yes
+save example.tray 3 "$(payload '"example.plugins"' '{}' '{"a":1}')"
+check "a tile of another widget refused" "$(refused $?)" yes
+save example.tray 1 "$(payload "$CLOUD" '{"items":["other"]}' '{"a":1}')"
+check "a tile that contradicts its expected settings refused" "$(refused $?)" yes
+save example.tray 3 '{"tile":"example.tray","expected":[],"values":{}}'
+check "expected settings that are no object refused" "$(refused $?)" yes
+save example.tray 3 '{"tile":"example.tray","expected":{},"values":"x"}'
+check "new settings that are no object refused" "$(refused $?)" yes
+printf '%s' "$GOOD" | "$LAYOUT" settings example.tray >/dev/null 2>&1
+check "without --from refused" "$(refused $?)" yes
+printf '%s' "$GOOD" | "$LAYOUT" settings example.tray --from 3 --entry-env >/dev/null 2>&1
+check "with --entry-env refused" "$(refused $?)" yes
+printf '' | "$LAYOUT" settings example.tray --from 3 "$GOOD" >/dev/null 2>&1
+check "settings on the command line refused" "$(refused $?)" yes
+big=$(head -c 1100000 /dev/zero | tr '\0' 'x')
+save example.tray 3 "$(payload '"example.tray"' '{"items":["dictation"]}' "{\"blob\":\"$big\"}")"
+check "more than 1 MiB refused" "$(refused $?)" yes
+check "the journal names the limit" "$(journal 'larger than')" 1
+check "shell.json unchanged" "$(hash_cfg)" "$before"
+check "canary never logged" "$(journal "$CANARY")" 0
+check "no temp files left" "$(stray_tmp)" 0
+
+echo "== only the first folder entry is read and changed"
+write_config <<EOF
+{"bar": {"layout": {"right": [{"id": "example.one"}, {"id": "example.two"},
+  {"id": "$FOLDER", "widgets": ["example.three"]},
+  {"id": "$FOLDER", "widgets": ["example.three"], "widgetSettings": {"example.three": {"x": 1}}}]}}}
+EOF
+run absorb example.one
+check "absorb: exit 0" "$?" 0
+save example.three 0 "$(payload '"example.three"' '{}' '{"y":2}')"
+check "settings: exit 0" "$?" 0
+check "the first folder changes" "$(q '[.bar.layout.right[] | select(.id == "'"$FOLDER"'")][0] | [.widgets, .widgetSettings]')" '[["example.three","example.one"],{"example.three":{"y":2}}]'
+check "the second stays as it was" "$(q '[.bar.layout.right[] | select(.id == "'"$FOLDER"'")][1] | [.widgets, .widgetSettings]')" '[["example.three"],{"example.three":{"x":1}}]'
+write_config <<EOF
+{"bar": {"layout": {"right": [{"id": "example.one"}, "$FOLDER"]}}}
+EOF
+run absorb example.one
+check "a folder entry written as a plain id takes a widget" "$(q '.bar.layout.right')" "[{\"id\":\"$FOLDER\",\"widgets\":[\"example.one\"]}]"
 
 echo "passed=$pass failed=$failn"
 [[ $failn -eq 0 ]]

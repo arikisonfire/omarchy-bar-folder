@@ -38,8 +38,8 @@ Every plugin you install wants its own icon in the bar, and sooner or later the 
 
 ## Requirements
 
-- Omarchy with the Quickshell-based shell (Omarchy Quattro), tested with Omarchy 4.5.0
-- `jq`, which Omarchy ships by default
+- Omarchy with the Quickshell-based shell (Omarchy Quattro), tested with Omarchy 4.6.0
+- `jq` and util-linux (`flock`, `setsid`), which Omarchy ships by default
 
 No sudo, no network access and no extra packages. See [SECURITY.md](SECURITY.md) for what Bar Folder reads and writes.
 
@@ -152,18 +152,20 @@ A widget may also set `tileTitle` (a string) to name its tile, for example after
 ## Tests
 
 ```sh
-tests/test-layout.sh             # layout changes, against copies of shell.json
+tests/test-layout.sh             # layout changes and saved settings, against copies of shell.json
 tests/test-resolve-widgets.sh    # which widgets may load
 node tests/test-folder-model.js  # every widget keeps to its own settings
 ```
 
-The two shell tests run in a temporary directory and never touch your configuration or the running shell. They also record the arguments of the commands the scripts start and check that no widget setting shows up there. The widget loading test also checks for plugin folders and the folder's widget list. The third test needs Node.js. It changes the folder's widget list under the widgets inside, the way a reorder, a tile dragged out or a slow widget lookup does, and checks that each widget still reads and saves only its own settings.
+The two shell tests run in a temporary directory and never touch your configuration or the running shell. They also record the arguments of the commands the scripts start and check that no widget setting shows up there. The widget loading test also checks for plugin folders and the folder's widget list. The layout test also saves settings while tiles move or go back to the bar, at the same time as a drag too, and checks that every save lands in its own tile or not at all, and that no tile ever ends up twice. The third test needs Node.js. It changes the folder's widget list under the widgets inside, the way a reorder, a tile dragged out or a slow widget lookup does, and checks that each widget still reads only its own settings and saves only into its own tile, one save at a time.
 
 ## How it works
 
 - Widgets inside the folder are loaded from their own entry points, invisible and zero-width underneath the folder icon. Their panels open right below the folder, just as they would from the bar.
 - The Omarchy bar has no drag-and-drop API for plugins. Bar Folder watches the bar's own drag state to notice when an icon is released over the folder. A future Omarchy update may change these internals. If dragging into the folder stops working, please open an issue.
-- Moving widgets rewrites `bar.layout` in `shell.json` with Omarchy's own `omarchy-shell-config` helper: the new file is written next to `shell.json` and renamed over it, so a change lands completely or not at all. It only runs after you drag something or confirm the first-run prompt, and it works in every bar section.
+- Moving widgets rewrites `bar.layout` in `shell.json` with Omarchy's own `omarchy-shell-config` helper: the new file is written next to `shell.json` and renamed over it, so a change lands completely or not at all. On Omarchy 4.6 a linked `shell.json` stays linked, as with Omarchy's own commands. It only runs after you drag something or confirm the first-run prompt, or when a widget inside the folder saves its settings, and it works in every bar section.
+- Every change Bar Folder makes goes through that helper script, one at a time under one lock, and changes the file as it is at that moment, never from an older copy. When a widget inside the folder saves a setting, only that widget's own tile changes, and only while the tile is still in the folder with the settings the widget started from. A save whose tile has gone back to the bar, or whose settings something else changed meanwhile, is left out, and the widget takes what `shell.json` holds. So a save can never bring a tile back into the folder that you just dragged out. Until `shell.json` shows a save, the widget keeps what it saved.
+- The shell keeps its own copy of `shell.json` and writes that copy back whole when a widget on the bar saves a setting, or when `omarchy bar put`, `move` or `set` changes the bar. A change that a helper wrote a moment earlier, before the shell read the file again, can be undone by that, be it one of Bar Folder's or one of Omarchy's own file-based commands such as `omarchy bar position`. That is how Omarchy works today. Bar Folder itself never writes from that copy.
 - A tile stands for the widget's bar button. It shows the glyph the widget draws, its drawn logo, the `icons` setting, or a picture of the button, in that order. Widgets in the folder draw their icons in the tile's colors.
 - `omarchy plugin list` shows third-party plugins that live in the folder as disabled, because they are no longer in the bar layout. They keep working.
 - The shell only runs a plugin's service while that plugin is on the bar. For plugins inside the folder, Bar Folder's own service starts it instead, exactly once no matter how many bars you have, and hands it only to that plugin's widget. As soon as the plugin is back on the bar, the shell takes over again. Lock and polkit clones and `keepLoaded` services are never started by Bar Folder.
@@ -171,7 +173,7 @@ The two shell tests run in a temporary directory and never touch your configurat
 - Tile subtitles show the first line of a plugin's tooltip, so long or multi-line tooltips never overflow a tile.
 - Each tile keeps its own entry in the folder's `widgets` list, the way the bar keeps its own widgets: under a key that stays while tiles move and settings change, never by position. A widget inside the folder reads and saves only that entry, even while the list changes underneath it, and once its tile has left the folder, its saves are dropped. When you drag a tile, the helper script gets that entry along and moves it only if it is still in place, so it never moves another one.
 - Widgets are resolved the same way the shell resolves plugins: manifests are validated, entry points must stay inside their plugin directory, third-party plugins cannot take over `omarchy.*` or other first-party ids, and a clone (as `omarchy plugin clone` makes it) only replaces a built-in, and only while that clone is enabled. A plugin that names another plugin as its source never takes over that plugin's tile or its settings. Tile titles are rendered as plain text.
-- Nothing from your configuration goes on a command line, which other local accounts could read in the process list. The settings of a widget you drag in, out or around reach the helper script in an environment variable. The folder's widget list reaches `resolve-widgets.sh` in its environment, and `shell.json` and the plugin manifests reach `jq` on its standard input. When a widget in the folder opens another plugin's panel, such as the network widget opening the Wi-Fi share card, the call goes to the shell's IPC inside the shell, the way `omarchy-shell` delivers it, so its details never appear in a process list.
+- Nothing from your configuration goes on a command line, which other local accounts could read in the process list. The settings of a widget you drag in, out or around reach the helper script in an environment variable, and the settings a widget inside the folder saves reach it on its standard input. The folder's widget list reaches `resolve-widgets.sh` in its environment, and `shell.json` and the plugin manifests reach `jq` on its standard input. When a widget in the folder opens another plugin's panel, such as the network widget opening the Wi-Fi share card, the call goes to the shell's IPC inside the shell, the way `omarchy-shell` delivers it, so its details never appear in a process list.
 
 ## License
 

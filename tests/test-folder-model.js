@@ -11,6 +11,13 @@
 // can tell, they also run through the positional lookup Bar Folder used
 // until 1.2.1 (`legacy` below), which must get them wrong.
 //
+// A save goes to layout.sh `settings` (tests/test-layout.sh), which changes
+// only the tile it names in the current shell.json. So the scenarios check
+// what the folder sends: that tile, as stored, with the settings it holds.
+// The save queue is checked last: saves run one at a time, a widget that
+// saves twice sends its newest settings, and it reads what it saved until
+// shell.json shows it.
+//
 // Usage: node tests/test-folder-model.js
 "use strict"
 
@@ -58,6 +65,11 @@ function load(folder) {
 
 function hostOf(hosts, id) {
   return hosts.find((host) => host.id === id)
+}
+
+// The save the folder sends when the widget under `key` saves `values`.
+function saveJob(items, widgetSettings, key, values) {
+  return M.nextSave(M.queueSave(M.saveQueue(), key, values), items, widgetSettings).job
 }
 
 // The lookup of Bar Folder 1.2.1, BarFolder.qml settingsAt() and
@@ -114,9 +126,9 @@ console.log("== a reorder before the folder catches up (plain ids)")
 
   check("the display widget reads its own settings", M.settingsFor(items, after.widgetSettings, display.key), DISPLAY)
   check("the stopwatch widget reads its own settings", M.settingsFor(items, after.widgetSettings, stopwatch.key), STOPWATCH)
-  const saved = M.persistedEntry(after, items, display.key, { scale: 3 })
-  check("a save lands in the display's entry", saved.widgetSettings["example.display"], { scale: 3 })
-  check("and leaves the stopwatch's alone", saved.widgetSettings["example.stopwatch"], STOPWATCH)
+  const job = saveJob(items, after.widgetSettings, display.key, { scale: 3 })
+  check("a save names the display's tile, at its new place", [job.id, job.from, job.payload.tile], ["example.display", 1, "example.display"])
+  check("with the display's settings and nothing else", job.payload, { tile: "example.display", expected: DISPLAY, values: { scale: 3 } })
   check("the ids to resolve are the same, so no resolver run", M.idSet(items), state.set)
   check("and every widget stays", M.hostSpecs(M.tiles(items, state.resolved)), M.hostSpecs(state.tiles))
   check("the tiles take the new order", M.tiles(items, state.resolved).map((tile) => tile.id), ["example.stopwatch", "example.display"])
@@ -135,9 +147,11 @@ console.log("== two instances of one widget trade places")
   check("the first instance keeps its key", M.itemFor(items, first.key).own, false)
   check("and reads its own settings", M.settingsFor(items, after.widgetSettings, first.key), { items: ["dictation"] })
   check("the second instance reads its own", M.settingsFor(items, after.widgetSettings, second.key), { items: ["cloud"], token: SECRET })
-  const saved = M.persistedEntry(after, items, second.key, { items: ["vault"] })
-  check("a save of the second lands in its own object, at its new place", saved.widgets, [{ id: "example.tray", items: ["vault"] }, "example.tray"])
-  check("and leaves the first one's settings alone", saved.widgetSettings, { "example.tray": { items: ["dictation"] } })
+  const job = saveJob(items, after.widgetSettings, second.key, { items: ["vault"] })
+  check("a save of the second names its own object, at its new place", [job.from, job.payload.tile], [0, cloud])
+  check("with its own settings", [job.payload.expected, job.payload.values], [{ items: ["cloud"], token: SECRET }, { items: ["vault"] }])
+  const plain = saveJob(items, after.widgetSettings, first.key, { items: ["vpn"] })
+  check("a save of the first names the plain id, with widgetSettings[id]", plain.payload, { tile: "example.tray", expected: { items: ["dictation"] }, values: { items: ["vpn"] } })
 }
 
 console.log("== settings change and the tiles move (written from elsewhere)")
@@ -164,7 +178,7 @@ console.log("== a tile dragged out while its widget still runs")
 
   check("1.2.1 hands the leaving display widget the stopwatch's settings", legacy.settingsAt(after, 0), STOPWATCH)
   check("the leaving widget reads nothing (keeps what it had)", M.settingsFor(items, after.widgetSettings, display.key), null)
-  check("and its saves are dropped", M.persistedEntry(after, items, display.key, { scale: 9 }), null)
+  check("and its saves are dropped", saveJob(items, after.widgetSettings, display.key, { scale: 9 }), null)
   check("the stopwatch keeps its key and settings", M.settingsFor(items, after.widgetSettings, stopwatch.key), STOPWATCH)
   check("only the leaving widget goes", M.hostSpecs(M.tiles(items, state.resolved)).map((spec) => JSON.parse(spec)[1]), ["example.stopwatch"])
 }
@@ -205,25 +219,97 @@ console.log("== entries without an id shift nothing")
   check("tiles only for entries with an id", state.tiles.map((tile) => tile.id), ["example.display", "example.stopwatch"])
 }
 
-console.log("== saving")
+console.log("== saving: what the folder sends")
 {
   const folder = { id: "io.github.arikisonfire.bar-folder", columns: 2, widgets: ["example.display", { id: "example.tray", items: ["a"] }],
     widgetSettings: { "example.display": DISPLAY } }
   const items = M.folderItems(folder.widgets, {})
   const [display, tray] = items
-  const saved = M.persistedEntry(folder, items, tray.key, { id: "something.else", items: ["b"] })
-  check("an instance's own object is replaced, its id kept", saved.widgets[1], { id: "example.tray", items: ["b"] })
-  check("the folder's own fields stay, its id left out", [saved.columns, "id" in saved], [2, false])
-  check("a save that changes nothing is dropped", M.persistedEntry(folder, items, display.key, { scale: 2 }), null)
-  const moved = Object.assign(clone(folder), { widgets: [{ id: "example.tray", items: ["a"] }, "example.display"] })
-  check("a save against a list that moved on is dropped", M.persistedEntry(moved, items, tray.key, { items: ["c"] }), null)
-  check("a save from an unknown key is dropped", M.persistedEntry(folder, items, "example.tray#99", { items: ["c"] }), null)
+  const job = saveJob(items, folder.widgetSettings, tray.key, { id: "something.else", items: ["b"] })
+  check("an instance names its own object, and an id in its settings renames nothing",
+    job.payload, { tile: { id: "example.tray", items: ["a"] }, expected: { items: ["a"] }, values: { items: ["b"] } })
+  check("the save carries only its tile, never the folder's entry", Object.keys(job.payload).sort(), ["expected", "tile", "values"])
+  check("a save from an unknown key sends nothing", saveJob(items, folder.widgetSettings, "example.tray#99", { items: ["c"] }), null)
   check("the saved values are copies", (() => {
     const values = { nested: { n: 1 } }
-    const entry = M.persistedEntry(folder, items, display.key, values)
+    const queue = M.queueSave(M.saveQueue(), display.key, values)
     values.nested.n = 2
-    return entry.widgetSettings["example.display"].nested.n
+    return M.nextSave(queue, items, folder.widgetSettings).job.payload.values.nested.n
   })(), 1)
+  const none = M.folderItems(["example.display"], {})
+  check("a plain id without stored settings starts from none", saveJob(none, {}, none[0].key, { scale: 1 }).payload.expected, {})
+}
+
+console.log("== saving: one at a time, the newest settings, read until shell.json shows them")
+{
+  const tray = (items) => ({ id: "example.tray", items })
+  let folder = { widgets: ["example.display", tray(["a"]), "example.stopwatch"],
+    widgetSettings: { "example.display": DISPLAY, "example.stopwatch": STOPWATCH } }
+  const memo = {}
+  let items = M.folderItems(folder.widgets, memo)
+  const [display, inst, stopwatch] = items
+  let q = M.saveQueue()
+
+  q = M.queueSave(q, display.key, { scale: 3 })
+  q = M.queueSave(q, stopwatch.key, { mode: "clock" })
+  q = M.queueSave(q, display.key, { scale: 4 })
+  check("a widget reads what it saved before it is sent", M.savedSettings(q, display.key), { scale: 4 })
+  let step = M.nextSave(q, items, folder.widgetSettings)
+  q = step.queue
+  check("the oldest tile goes first, with its newest settings only", [step.job.key, step.job.payload.values], [display.key, { scale: 4 }])
+  check("nothing else runs meanwhile", M.nextSave(q, items, folder.widgetSettings).job, null)
+  q = M.queueSave(q, display.key, { scale: 5 })
+  check("it reads its newest settings while its save runs", M.savedSettings(q, display.key), { scale: 5 })
+  q = M.finishSave(q, 0, 1000)
+  step = M.nextSave(q, items, folder.widgetSettings)
+  q = step.queue
+  check("then the next tile", [step.job.key, step.job.payload.values], [stopwatch.key, { mode: "clock" }])
+  q = M.finishSave(q, 0, 1000)
+  step = M.nextSave(q, items, folder.widgetSettings)
+  q = step.queue
+  check("a tile that saved again starts from its save that landed, though shell.json does not show it yet",
+    [step.job.key, step.job.payload.expected, step.job.payload.values], [display.key, { scale: 4 }, { scale: 5 }])
+  q = M.finishSave(q, 0, 2000)
+  check("nothing waits now", M.nextSave(q, items, folder.widgetSettings).job, null)
+
+  check("both wait for shell.json", M.savesSettling(q), true)
+  check("an old shell.json keeps them", M.settleSaves(q, items, folder.widgetSettings, 2500), q)
+  folder = { widgets: folder.widgets, widgetSettings: { "example.display": { scale: 5 }, "example.stopwatch": STOPWATCH } }
+  items = M.folderItems(folder.widgets, memo)
+  q = M.settleSaves(q, items, folder.widgetSettings, 2600)
+  check("a tile shell.json shows lets go", M.savedSettings(q, display.key), undefined)
+  check("the other still reads its save", M.savedSettings(q, stopwatch.key), { mode: "clock" })
+  q = M.settleSaves(q, items, folder.widgetSettings, 1000 + M.SAVE_SETTLE_MS)
+  check("after a while it reads shell.json again", [M.savedSettings(q, stopwatch.key), M.savesSettling(q)], [undefined, false])
+
+  {
+    let r = M.queueSave(M.saveQueue(), inst.key, { items: ["b"] })
+    r = M.finishSave(M.nextSave(r, items, folder.widgetSettings).queue, 0, 3000)
+    r = M.queueSave(r, inst.key, { items: ["c"] })
+    const again = M.nextSave(r, items, folder.widgetSettings).job
+    check("an instance that saves again names itself as its last save left it, before shell.json shows it",
+      [again.payload.tile, again.payload.expected, again.payload.values], [tray(["b"]), { items: ["b"] }, { items: ["c"] }])
+  }
+
+  q = M.queueSave(q, inst.key, { items: ["b"] })
+  check("a dragged instance goes as it will be once its settings have landed",
+    [M.movedTile(q, inst), M.movedTile(q, display), M.movedTile(M.saveQueue(), inst)], [tray(["b"]), "example.display", tray(["a"])])
+  step = M.nextSave(q, items, folder.widgetSettings)
+  q = M.queueSave(step.queue, inst.key, { items: ["c"] })
+  q = M.finishSave(q, 75, 3000)
+  check("a save left out drops what the widget saved since", [M.savedSettings(q, inst.key), M.nextSave(q, items, folder.widgetSettings).job], [undefined, null])
+  q = M.queueSave(q, inst.key, { items: ["d"] })
+  q = M.finishSave(M.nextSave(q, items, folder.widgetSettings).queue, 1, 3000)
+  check("so does a failed one", M.savedSettings(q, inst.key), undefined)
+
+  q = M.queueSave(q, inst.key, { items: ["e"] })
+  const gone = M.folderItems(["example.display", "example.stopwatch"], memo)
+  check("a tile that has left drops its queued settings", [M.settleSaves(q, gone, folder.widgetSettings, 4000).entries[inst.key], M.nextSave(q, gone, folder.widgetSettings).job], [undefined, null])
+  step = M.nextSave(q, items, folder.widgetSettings)
+  q = M.settleSaves(step.queue, gone, folder.widgetSettings, 4000)
+  check("one whose save runs keeps it until it ends", M.savedSettings(q, inst.key), { items: ["e"] })
+  q = M.settleSaves(M.finishSave(q, 0, 4100), gone, folder.widgetSettings, 4200)
+  check("and lets go once it has", M.savedSettings(q, inst.key), undefined)
 }
 
 console.log("== keys and lists")

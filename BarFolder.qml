@@ -24,6 +24,10 @@ import "lib/FolderModel.js" as FolderModel
 //     "columns": 2,                                // optional
 //     "widgetSettings": { "<id>": { ... } } }     // inline settings for each widget inside
 //
+// A widget inside saves its settings through layout.sh `settings`, under the
+// same lock as every layout change and as a change of its own tile in the
+// current shell.json (see "settings of the widgets inside" below).
+//
 // Until "widgets" exists the panel offers to move the default set in; the
 // bar layout is only ever changed after that confirmation or a drag.
 Panel {
@@ -60,9 +64,13 @@ Panel {
   // The ids to resolve, each once and sorted, so a reorder leaves it as is.
   readonly property string idSet: FolderModel.idSet(root.folderItems)
 
-  // The inline bar settings of the tile under `key`; null once it has left.
+  // The inline bar settings of the tile under `key`: what its widget saved
+  // last while shell.json does not show that yet, else what shell.json holds.
+  // null once the tile has left.
   function settingsFor(key) {
-    return FolderModel.settingsFor(root.folderItems, root.widgetSettings, key)
+    var stored = FolderModel.settingsFor(root.folderItems, root.widgetSettings, key)
+    var saved = FolderModel.savedSettings(root.saves, key)
+    return stored !== null && saved !== undefined ? saved : stored
   }
   readonly property var labels: root.setting("labels", ({}))
   readonly property var icons: root.setting("icons", ({}))
@@ -163,16 +171,85 @@ Panel {
     resolver.running = true
   }
 
-  // A hosted widget saved its inline settings: into its own object when it is
-  // a further instance, else into widgetSettings[id]. The tile is found by
-  // its key, so the save lands in that widget's own entry; once the tile has
-  // left the folder, the save is dropped.
+  // ---- settings of the widgets inside ---------------------------------------
+  // A hosted widget saved its inline settings. They never go through the
+  // shell's copy of shell.json, which may not show a layout change yet:
+  // layout.sh `settings` writes them into that one tile of the current file,
+  // under the lock every layout change takes, and only while the tile is still
+  // in the folder with the settings the save started from (into its own
+  // object when it is a further instance, else into widgetSettings[id]).
+  // Saves run one at a time, oldest first (lib/FolderModel.js); the widget
+  // reads what it saved until shell.json shows it. Once the tile has left the
+  // folder, its saves are dropped.
+  property var saves: FolderModel.saveQueue()
+
   function persistWidgetSettings(key, values) {
-    var entry = FolderModel.persistedEntry(root.settings, root.folderItems, key, values)
-    if (!entry) return
-    root.settings = entry
-    if (root.bar && root.bar.shell && typeof root.bar.shell.updateEntryInline === "function")
-      root.bar.shell.updateEntryInline(root.moduleName, entry)
+    if (!FolderModel.itemFor(root.folderItems, key)) return
+    root.saves = FolderModel.queueSave(root.saves, key, values)
+    root.runSaves()
+  }
+
+  function runSaves() {
+    if (root.saves.job) return
+    var step = FolderModel.nextSave(root.saves, root.folderItems, root.widgetSettings)
+    root.saves = step.queue
+    var job = step.job
+    if (!job) return
+    var script = String(Qt.resolvedUrl("layout.sh")).replace(/^file:\/\//, "")
+    // The settings go to its standard input, never on the command line, which
+    // other local accounts can read in /proc. It runs in a session of its own
+    // (setsid -f, waited for with -w): should this folder go away with its
+    // bar, the save that has started still lands.
+    saver.result = -1
+    saver.command = ["setsid", "-f", "-w", script, "settings", job.id, "--from", String(job.from)]
+    saver.stdinEnabled = true
+    saver.running = true
+    saver.write(JSON.stringify(job.payload))
+    saver.stdinEnabled = false
+    saveWatchdog.restart()
+  }
+
+  function finishSave(code) {
+    if (!root.saves.job) return
+    saveWatchdog.stop()
+    root.saves = FolderModel.finishSave(root.saves, code, Date.now())
+    Qt.callLater(root.runSaves)
+  }
+
+  function settleSaves() {
+    var next = FolderModel.settleSaves(root.saves, root.folderItems, root.widgetSettings, Date.now())
+    if (next !== root.saves) root.saves = next
+  }
+
+  onFolderItemsChanged: Qt.callLater(root.settleSaves)
+  onWidgetSettingsChanged: Qt.callLater(root.settleSaves)
+
+  Process {
+    id: saver
+    // layout.sh's exit status; -1 when it was killed or could not start.
+    property int result: -1
+    onExited: function(exitCode, exitStatus) { saver.result = exitStatus === 0 ? exitCode : -1 }
+    // Also when it could not start at all, which emits no exited().
+    onRunningChanged: if (!saver.running) root.finishSave(saver.result)
+  }
+
+  // A save that does not end (it waits for the lock, say) must not hold up
+  // the ones behind it: after a while it counts as failed.
+  Timer {
+    id: saveWatchdog
+    interval: 30000
+    onTriggered: {
+      if (saver.running) saver.running = false
+      else root.finishSave(-1)
+    }
+  }
+
+  // A save that landed is shown by shell.json once the shell has reloaded it.
+  Timer {
+    interval: 1000
+    repeat: true
+    running: FolderModel.savesSettling(root.saves)
+    onTriggered: root.settleSaves()
   }
 
   function titleFor(item, host) {
@@ -569,8 +646,10 @@ Panel {
     // travels itself in the environment (BAR_FOLDER_ENTRY), so layout.sh
     // moves that very entry, or nothing should the list have changed before
     // it runs. Several instances of a widget stay apart this way.
+    // A tile whose widget saved settings that shell.json does not show yet
+    // goes as it will be once they have landed.
     var from = ["--from", String(item.index), "--entry-env"]
-    var environment = { BAR_FOLDER_ENTRY: JSON.stringify(item.entry) }
+    var environment = { BAR_FOLDER_ENTRY: JSON.stringify(FolderModel.movedTile(root.saves, item)) }
 
     if (target.kind === "tile") {
       var onto = FolderModel.itemFor(root.folderItems, target.key)

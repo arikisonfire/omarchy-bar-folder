@@ -7,6 +7,7 @@
 #                                                              folder -> bar, next to anchor
 #                                                              (default: just before the folder icon)
 #   layout.sh reorder <id> <index> [--from <i>] [--entry-env]  move a tile inside the folder
+#   layout.sh settings <id> --from <i>                         save a tile's inline settings (JSON on stdin, see below)
 #   layout.sh release-all                                      put every widget back on the bar (before uninstalling)
 #
 # The folder entry lists its tiles in `widgets`. A plain id is a widget whose
@@ -28,16 +29,38 @@
 #     moves nothing rather than another instance with other settings.
 #   - `release ... <nth>` lands next to the nth bar entry (from 0, in bar order)
 #     with the anchor id.
+#   - `settings` saves the inline settings a widget inside the folder saved,
+#     as a change of that one tile in the current shell.json, under the same
+#     lock as every layout change. Standard input holds one JSON object,
+#       {"tile": <the tile as stored in `widgets`>,
+#        "expected": <the settings the widget started from>,
+#        "values": <its new settings>},
+#     at most 1 MiB and never on a command line. The tile is the one at
+#     position <i> while that still holds it, else the only tile equal to it.
+#     The settings land only while the tile still has the expected ones.
+#     Otherwise nothing is written and the command exits with 75 (EX_TEMPFAIL),
+#     without a notification: the tile has left the folder, or its settings
+#     changed meanwhile, and the folder then shows the widget what shell.json
+#     holds.
 #
 # Inline bar settings travel along both ways. Built-in tiles (builtin.*) have
 # no bar widget, so releasing one just removes it. Nothing here runs unless
-# the user drags something or confirms first-run setup. A failed command
-# leaves shell.json as it was, logs why to the user journal
-# (journalctl --user -t bar-folder) and shows a notification.
+# the user drags something or confirms first-run setup, or a widget inside the
+# folder saves its settings. A failed command leaves shell.json as it was,
+# logs why to the user journal (journalctl --user -t bar-folder) and shows a
+# notification. Only the first folder entry of the bar layout is ever read or
+# changed.
 
 set -euo pipefail
 
 FOLDER_ID="io.github.arikisonfire.bar-folder"
+
+# As in omarchy-shell-config, which defines it again: for errors found before
+# it is sourced.
+fail() {
+  echo "${0##*/}: $*" >&2
+  exit 1
+}
 
 valid_id() {
   [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && $1 != *..* && $1 != "$FOLDER_ID" ]]
@@ -62,9 +85,12 @@ HELPERS='
     .bar.layout |= with_entries(.value |= (if type == "array" then f else . end));
   def insert_at($item; $index):
     if $index < 0 or $index > length then . + [$item] else .[:$index] + [$item] + .[$index:] end;
+  # Only the first folder entry counts, for reading and for writing alike.
   def folder_location: first(bar_entries | select(.entry | entry_id == $folder) | [.section, .index]) // null;
-  def folder_entry: first(bar_entries | select(.entry | entry_id == $folder) | .entry) // null;
-  def folder_update(f): each_section(map(if entry_id == $folder then f else . end));
+  def folder_entry: first(bar_entries | select(.entry | entry_id == $folder) | .entry | as_object) // null;
+  def folder_update(f):
+    folder_location as $f
+    | if $f == null then . else .bar.layout[$f[0]][$f[1]] |= (as_object | f) end;
   def require_folder: if folder_location == null then error("Bar Folder is not on the bar") else . end;
   def folder_widgets: (folder_entry // {}) | .widgets | if type == "array" then . else [] end;
   def has_plain($id): folder_widgets | any(.[]; type == "string" and . == $id);
@@ -75,9 +101,10 @@ HELPERS='
   def drop_at($p): .bar.layout[$p[0]] |= del(.[$p[1]]);
   # widgetSettings[$id] belongs to the plain id; nothing stale may outlive it.
   def set_settings($id; $inline):
-    if ($inline | length) > 0 then .widgetSettings = ((.widgetSettings // {}) + {($id): $inline})
-    elif .widgetSettings then .widgetSettings |= del(.[$id])
-    else . end;
+    (.widgetSettings | if type == "object" then . else {} end) as $all
+    | if ($inline | length) > 0 then .widgetSettings = ($all + {($id): $inline})
+      elif .widgetSettings != null then .widgetSettings = ($all | del(.[$id]))
+      else . end;
   # The tile to move: position $from when it holds $id (and is $tile, when
   # the folder sent it), else the first $id.
   def tile_index($id; $from; $tile):
@@ -96,7 +123,60 @@ HELPERS='
   # Putting a widget back never wipes other instances of the same widget:
   # only an exact duplicate of the entry goes first.
   def without_equal_entry($entry): each_section(map(select(as_object != $entry)));
+  # `settings`: the tile at position $from while it still holds $tile, else
+  # the only tile equal to it; null when there is none, or more than one.
+  def tile_at($tile; $from):
+    folder_widgets as $w
+    | if $from < ($w | length) and $w[$from] == $tile then $from
+      else [$w | to_entries[] | select(.value == $tile) | .key] | if length == 1 then .[0] else null end
+      end;
+  # The inline settings the tile at $i keeps: its own, or widgetSettings[id].
+  def tile_settings($i):
+    folder_widgets[$i] as $t
+    | if ($t | type) == "object" then $t | del(.id)
+      else (folder_entry.widgetSettings | if type == "object" then .[$t | entry_id] else null end)
+        | if type == "object" then . else {} end
+      end;
+  # What saving the settings $p.values of the tile $p.tile, which had
+  # $p.expected, comes to: "write <i>" for the tile at <i>, "same" when it
+  # has them already, "gone" when the folder no longer holds the tile there,
+  # "changed" when its settings changed meanwhile.
+  def settings_verdict($p):
+    ($p.values | del(.id)) as $values
+    | if folder_location == null then "gone"
+      else tile_at($p.tile; $from) as $i
+        | if $i == null then
+            (if ($p.tile | type) == "object" and tile_at({id: $id} + $values; $from) != null
+             then "same" else "gone" end)
+          else tile_settings($i) as $s
+            | if $s == $values then "same"
+              elif $s == ($p.expected | del(.id)) then "write \($i)"
+              else "changed" end
+          end
+      end;
 '
+
+# The largest settings payload `settings` takes, in bytes.
+SETTINGS_MAX=1048576
+# The exit status of a save that no longer applies and was left out.
+LEFT_OUT=75
+
+# `settings` reads its payload from stdin before it takes the lock, so a slow
+# writer never holds up other changes. The payload stays in this shell; jq
+# gets it through a pipe (printf is a builtin), never as an argument.
+read_settings() {
+  payload=$(head -c $((SETTINGS_MAX + 1)))
+  local bytes
+  bytes=$(LC_ALL=C; printf '%s' "${#payload}")
+  ((bytes <= SETTINGS_MAX)) || fail "the settings of $id are larger than $SETTINGS_MAX bytes"
+  printf '%s' "$payload" | jq -n -e --arg id "$id" '
+    [inputs] | length == 1 and (.[0] | type == "object"
+      and (.values | type == "object") and (.expected | type == "object")
+      and ((.tile | type) == "string" and .tile == $id
+        or (.tile | type) == "object" and (.tile.id | type) == "string" and .tile.id == $id
+          and (.tile | del(.id)) == (.expected | del(.id))))
+  ' >/dev/null 2>&1 || fail "the saved settings of $id are not valid"
+}
 
 # With --entry-env, release and reorder get the dragged tile in
 # $BAR_FOLDER_ENTRY: as stored in `widgets`, so a plain id or an object with
@@ -134,6 +214,15 @@ main() {
   config_dir=$(dirname -- "$CONFIG_FILE")
   mkdir -p -- "$config_dir"
   export TMPDIR=$config_dir
+
+  if [[ $command == settings ]]; then
+    (($# == 1)) || fail "usage: settings <id> --from <i> (the settings on stdin)"
+    id=$1
+    valid_id "$id" || fail "invalid id: $id"
+    [[ $from != null ]] || fail "settings needs --from"
+    [[ $from_env == false ]] || fail "settings takes its tile on stdin"
+    read_settings
+  fi
 
   # Serialize edits: every command reads shell.json, changes it and writes it
   # back, and two quick drags would otherwise overwrite each other. The lock is
@@ -257,6 +346,38 @@ main() {
         --argjson from_env "$from_env"
       ;;
 
+    settings)
+      # Under the lock: where the tile is now, and whether it still has the
+      # settings the widget started from. Then the commit checks it again,
+      # on the file it rewrites.
+      verdict=$(jq -r --slurpfile p <(printf '%s' "$payload") --arg folder "$FOLDER_ID" --arg id "$id" \
+        --argjson from "$from" "$NORMALIZE | $HELPERS settings_verdict(\$p[0])" "$(source_file)") \
+        || fail "could not read shell.json"
+      case $verdict in
+        same) exit 0 ;;
+        gone)
+          echo "${0##*/}: the settings of $id were not saved: its tile is no longer in the folder there" >&2
+          exit "$LEFT_OUT"
+          ;;
+        changed)
+          echo "${0##*/}: the settings of $id were not saved: they changed in shell.json meanwhile" >&2
+          exit "$LEFT_OUT"
+          ;;
+        "write "*) at=${verdict#write } ;;
+        *) fail "could not read shell.json" ;;
+      esac
+      [[ $at =~ ^[0-9]+$ ]] || fail "could not read shell.json"
+      commit "$NORMALIZE | $HELPERS
+        \$p[0] as \$p
+        | if settings_verdict(\$p) != \"write \(\$at)\" then error(\"shell.json changed while saving\") else . end
+        | (\$p.values | del(.id)) as \$values
+        | folder_update(
+            if (.widgets[\$at] | type) == \"object\" then .widgets[\$at] = ({id: \$id} + \$values)
+            else set_settings(\$id; \$values) end)
+      " --slurpfile p <(printf '%s' "$payload") --arg folder "$FOLDER_ID" --arg id "$id" \
+        --argjson from "$from" --argjson at "$at"
+      ;;
+
     *)
       fail "unknown command: $command"
       ;;
@@ -272,6 +393,7 @@ describe() {
     release) echo "put $id back on the bar" ;;
     release-all) echo "put the icons back on the bar" ;;
     reorder) echo "move $id inside the folder" ;;
+    settings) echo "save the settings of $id" ;;
     *) echo "change the bar layout" ;;
   esac
 }
@@ -286,7 +408,8 @@ shift || true
 status=0
 (main "$@") 2> >(log_errors) || status=$?
 
-if ((status != 0)) && command -v notify-send >/dev/null 2>&1; then
+# A save that no longer applies was left out on purpose (see `settings`).
+if ((status != 0 && status != LEFT_OUT)) && command -v notify-send >/dev/null 2>&1; then
   notify-send -a "Bar Folder" "Bar Folder" \
     "Could not $(describe "${1:-}"). Nothing was changed. Details: journalctl --user -t bar-folder" \
     >/dev/null 2>&1 || true
