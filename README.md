@@ -117,7 +117,10 @@ o.bind("SUPER + CTRL + D", "Display", "omarchy-shell io.github.arikisonfire.bar-
 
 ```sh
 omarchy plugin update io.github.arikisonfire.bar-folder
+omarchy restart shell
 ```
+
+The restart loads the new version. Without it, the running shell keeps the old one until your next login.
 
 ## Uninstall
 
