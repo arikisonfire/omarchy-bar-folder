@@ -459,11 +459,11 @@ console.log("== dragging between the bar and the folder")
     .every(piece => Buffer.byteLength(piece) <= 120000 && Buffer.from(piece).toString() === piece), true)
   check("nine pieces are the most", [Object.keys(M.entryEnvironment("x".repeat(9 * 120000))).length, M.entryEnvironment("x".repeat(9 * 120000 + 1))], [9, null])
 
-  check("a notification has the title as it is", M.noticeTitle("Sunset <Night> & Light"), "Sunset <Night> & Light")
-  check("on one line", M.noticeTitle("  Two\nlines,\ttab\u0000and\u009b more\u2028"), "Two lines, tab and more")
-  check("up to 60 characters", M.noticeTitle("x".repeat(60)), "x".repeat(60))
-  check("a longer one is cut", M.noticeTitle("x".repeat(61)), "x".repeat(59) + "\u2026")
-  check("not within a character", M.noticeTitle("\ud83c\udf19".repeat(200000)), "\ud83c\udf19".repeat(59) + "\u2026")
+  check("a notification has the name as it is", M.noticeName("Sunset <Night> & Light"), "Sunset <Night> & Light")
+  check("on one line", M.noticeName("  Two\nlines,\ttab\u0000and\u009b more\u2028"), "Two lines, tab and more")
+  check("up to 60 characters", M.noticeName("x".repeat(60)), "x".repeat(60))
+  check("a longer one is cut", M.noticeName("x".repeat(61)), "x".repeat(59) + "\u2026")
+  check("not within a character", M.noticeName("\ud83c\udf19".repeat(200000)), "\ud83c\udf19".repeat(59) + "\u2026")
 }
 
 console.log("passed=" + pass + " failed=" + fail)

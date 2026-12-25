@@ -246,11 +246,11 @@ HIDES="It hides itself at the moment and appears once it has something to show."
 BAR_FOLDER_HIDING="Night Light" BAR_FOLDER_ENTRY='"example.plugins"' run release example.plugins omarchy.clock before --from 0 --entry-env
 check "exit 0" "$?" 0
 check "it is on the bar" "$(q '[.bar.layout.right[] | select(.id == "example.plugins")] | length')" 1
-check "one notification, with the title of the tile" "$(said)" "notify-send|-a|Bar Folder|--|Night Light is on the bar|$HIDES|"
-check "the title is on no other command line, and in no log" "$(tr '\0' '\n' <"$T/argv.log" | grep -c "Night Light")/$(grep -c "Night Light" "$T/logger.log" 2>/dev/null || true)" 1/0
+check "one notification, with the name of the plugin" "$(said)" "notify-send|-a|Bar Folder|--|Night Light is on the bar|$HIDES|"
+check "the name is on no other command line, and in no log" "$(tr '\0' '\n' <"$T/argv.log" | grep -c "Night Light")/$(grep -c "Night Light" "$T/logger.log" 2>/dev/null || true)" 1/0
 fixture_d
 BAR_FOLDER_HIDING="--help <b>&amp; \$HOME" run release example.plugins
-check "a title is text, whatever it looks like" "$(said)" "notify-send|-a|Bar Folder|--|--help <b>&amp; \$HOME is on the bar|$HIDES|"
+check "a name is text, whatever it looks like" "$(said)" "notify-send|-a|Bar Folder|--|--help <b>&amp; \$HOME is on the bar|$HIDES|"
 fixture_d
 run release example.plugins
 check "a widget that shows itself needs none" "$(said)" ""
@@ -669,6 +669,15 @@ before=$(hash_cfg)
 BAR_FOLDER_ENTRY='{"id":"example.cmd","type":"command"}' run absorb example.cmd -1 --entry-env
 check "a custom module cannot go in" "$(refused $?)" yes
 check "shell.json unchanged" "$(hash_cfg)" "$before"
+write_config <<EOF
+{"bar": {"layout": {"left": [{"id": "note $CANARY", "exec": "date"}], "right": [{"id": "$FOLDER", "widgets": ["example.one", "example.two"]}]}}}
+EOF
+BAR_FOLDER_ANCHOR="note $CANARY" run release example.one "" before
+check "an id sent in the environment: exit 0" "$?" 0
+check "the tile lands next to it" "$(q '[.bar.layout.left[] | .id]')" "[\"example.one\",\"note $CANARY\"]"
+check "and it is in no argv and no log" "$(leaked)" 0
+BAR_FOLDER_ANCHOR="note $CANARY" run release example.two example.one after
+check "one on the command line goes first" "$(q '[.bar.layout.left[] | .id]')" "[\"example.one\",\"example.two\",\"note $CANARY\"]"
 
 echo "== widgets that work only on the bar"
 # A third-party menu, with an ordinary plugin beside it. Whether a built-in is

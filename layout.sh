@@ -31,10 +31,11 @@
 #     still holds exactly that entry: a list that changed in the meantime
 #     moves nothing rather than another instance with other settings.
 #   - `release ... <nth>` lands next to the nth bar entry (from 0, in bar order)
-#     with the anchor id.
+#     with the anchor id. The folder sends that id in $BAR_FOLDER_ANCHOR, with
+#     an empty argument in its place: a custom module may have any text for one.
 #   - With $BAR_FOLDER_HIDING, `release` shows a notification that the widget is
 #     on the bar but hides itself there at the moment. The variable holds the
-#     title of the tile.
+#     name of its plugin.
 #   - `put-back` waits until the bar has dropped the folder's entry, which
 #     $BAR_FOLDER_ENTRY holds as it was, and then puts the widgets inside where
 #     the folder was. <count> is how many folders the bar held before: while it
@@ -85,7 +86,9 @@ unset BAR_FOLDER_ENTRY BAR_FOLDER_ENTRY_{2..9}
 
 # Set by the folder when what is dragged out shows nothing on the bar for now.
 hiding=${BAR_FOLDER_HIDING:-}
-unset BAR_FOLDER_HIDING
+# The id of the bar entry next to which a tile lands (release).
+beside=${BAR_FOLDER_ANCHOR:-}
+unset BAR_FOLDER_HIDING BAR_FOLDER_ANCHOR
 
 # As in omarchy-shell-config, which defines it again: for errors found before
 # it is sourced.
@@ -389,11 +392,11 @@ main() {
     release)
       (($# >= 1 && $# <= 4)) || fail "usage: release <id> [anchor] [before|after] [nth] [--from <i>]"
       id=$1
-      anchor=${2:-$FOLDER_ID}
+      anchor=${2:-${beside:-$FOLDER_ID}}
       side=${3:-before}
       nth=${4:-0}
       valid_id "$id" || fail "invalid id: $id"
-      valid_anchor "$anchor" || fail "invalid anchor: $anchor"
+      valid_anchor "$anchor" || fail "invalid anchor"
       [[ $side == before || $side == after ]] || fail "invalid side: $side"
       [[ $nth =~ ^[0-9]+$ ]] || fail "invalid anchor position: $nth"
       if [[ $from_env == true ]]; then check_sent_tile; fi
@@ -417,7 +420,7 @@ main() {
                   else .bar.layout[\$f[0]] |= insert_at(\$entry; \$f[1]) end
               end
           end
-      " --arg folder "$FOLDER_ID" --arg id "$id" --arg anchor "$anchor" --argjson nth "$nth" \
+      " --arg folder "$FOLDER_ID" --arg id "$id" --rawfile anchor <(printf '%s' "$anchor") --argjson nth "$nth" \
         --argjson from "$from" --slurpfile sent <(printf '%s' "$sent") \
         --argjson after "$([[ $side == after ]] && echo true || echo false)"
       ;;
@@ -552,7 +555,7 @@ log_errors() {
   if command -v logger >/dev/null 2>&1; then journal_lines | logger -t bar-folder; else cat >/dev/null; fi
 }
 
-# notify <title> <text>. After `--` no title passes for an option.
+# notify <title> <text>. After `--` no name passes for an option.
 notify() {
   if command -v notify-send >/dev/null 2>&1; then
     notify-send -a "Bar Folder" -- "$1" "$2" >/dev/null 2>&1 || true
