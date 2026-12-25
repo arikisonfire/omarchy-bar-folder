@@ -466,8 +466,9 @@ Panel {
   // ---- layout changes -----------------------------------------------------
 
   // Runs layout.sh. `entry` is what moves, as JSON: the dragged bar entry, the
-  // dragged tile or the folder's own entry.
-  function runLayout(args, entry) {
+  // dragged tile or the folder's own entry. `hiding` is the title of a tile
+  // whose widget shows nothing on the bar at the moment, else "".
+  function runLayout(args, entry, hiding) {
     // Detached with a short delay: the bar applies its own drop (and may
     // rebuild this widget) first, and the edit must survive that rebuild.
     var script = String(Qt.resolvedUrl("layout.sh")).replace(/^file:\/\//, "")
@@ -479,6 +480,7 @@ Panel {
     // Its settings travel in the environment, never as arguments: other local
     // accounts can read a process's arguments in /proc, not its environment.
     var environment = FolderModel.entryEnvironment(entry)
+    if (environment && hiding) environment.BAR_FOLDER_HIDING = hiding
     if (environment) Quickshell.execDetached({ command: command, environment: environment })
     else Quickshell.execDetached(["notify-send", "-a", "Bar Folder", "Bar Folder", args[0] === "put-back"
       ? "The folder left the bar, but its icons could not be put back: their settings are too large."
@@ -971,16 +973,23 @@ Panel {
       if (onto && onto.key !== key) root.runLayout(["reorder", item.id, String(onto.index)].concat(from), entry)
       return
     }
+    // An icon that hides itself on the bar would look lost there, so layout.sh
+    // says where it is. Only the widget in the folder knows: the one on the bar
+    // is new and may need a moment to find out what it has to show.
+    var host = root.hostByKey(key)
+    var hiding = host && host.hidesItself() ? FolderModel.noticeTitle(root.titleFor(root.tileFor(key), host)) : ""
     root.pendingOut = root.pendingOut.concat([key])
     pendingOutReset.restart()
     if (target.kind === "bar") {
       var args = ["release", item.id, target.anchor, target.after ? "after" : "before"]
       if (target.nth >= 0) args.push(String(target.nth))
-      root.runLayout(args.concat(from), entry)
+      root.runLayout(args.concat(from), entry, hiding)
     } else {
-      root.runLayout(["release", item.id].concat(from), entry)
+      root.runLayout(["release", item.id].concat(from), entry, hiding)
     }
-    if (root.tiles.length <= 1) root.close()
+    // Omarchy draws notifications behind an open panel, so the folder makes room
+    // for this one.
+    if (hiding || root.tiles.length <= 1) root.close()
   }
 
   // A tile dragged out stays hidden (by key) until the new layout arrives;

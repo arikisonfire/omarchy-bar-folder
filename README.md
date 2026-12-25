@@ -74,6 +74,8 @@ Nothing on your bar changes on its own. The first time you open the folder, it a
 | Right- or middle-click, scroll on a tile | Forwarded to the plugin |
 | Drag the folder icon off the bar | Put every icon inside back on the bar, where the folder was |
 
+Some widgets hide themselves on the bar while they have nothing to show, as a night light may by day. Inside the folder their tile is always there. When you drag one out while it hides itself, the folder closes and a notification says that the icon is on the bar.
+
 ## What stays on the bar
 
 Some icons need something the Omarchy shell gives only to widgets on the bar:

@@ -136,6 +136,16 @@ Item {
 
   onTargetsChanged: treeScan.restart()
 
+  // Whether the bar would show nothing for the widget at the moment: it gives
+  // no room to one that hides itself, as a night light may by day, or that has
+  // no size (Bar.qml, widgetWidth and widgetHeight). The folder has a tile for
+  // it all the same.
+  function hidesItself() {
+    if (!widget || !loader.visible) return false
+    var vertical = !!root.realBar && root.realBar.vertical === true
+    return !widget.visible || !(widget.implicitHeight > 0) || !(vertical || widget.implicitWidth > 0)
+  }
+
   readonly property bool labelled: !!primaryTarget && typeof primaryTarget.text === "string" && primaryTarget.text !== ""
   readonly property var glyphItem: primaryTarget && !labelled ? glyphItemIn(primaryTarget, 0) : null
   readonly property string glyph: {

@@ -63,6 +63,7 @@ run() { "$LAYOUT" "$@" 2>&1 | cat >/dev/null; return "${PIPESTATUS[0]}"; }
 reset_logs() { rm -f "$T/argv.log" "$T/notify-send.log" "$T/logger.log" "$T/omarchy-shell.log"; }
 leaked() { cat "$T/argv.log" "$T/logger.log" 2>/dev/null | tr '\0' '\n' | grep -c -- "$CANARY"; }
 notified() { if [[ -s $T/notify-send.log ]]; then echo yes; else echo no; fi; }
+said() { tr '\0' '|' 2>/dev/null <"$T/notify-send.log"; }
 # Temp files of the helper (Omarchy 4.5: tmp.*, 4.6: shell.json.*) and of bash.
 stray_tmp() { find "$HOME/.config/omarchy" -maxdepth 1 \( -name 'tmp.*' -o -name 'shell.json.*' -o -name 'sh-thd*' \) | wc -l; }
 in_folder() { echo ".bar.layout.$1[] | select(.id == \"$FOLDER\")"; }
@@ -238,6 +239,28 @@ BAR_FOLDER_ENTRY='"example.tray"' run release example.tray --from 2 --entry-env
 check "a plain id goes back too" "$?" 0
 check "with the settings kept for it" "$(q '[.bar.layout.right[] | select(.id == "example.tray") | .items[0]]')" '["dictation","cloud"]'
 check "and nothing kept for it in the folder" "$(q "$(in_folder right) | [.widgets, (.widgetSettings // {} | has(\"example.tray\"))]")" '[[{"id":"example.tray","items":["vault"]},"example.plugins"],false]'
+
+echo "== a widget that hides itself: a notification says that it is on the bar"
+fixture_d
+HIDES="It hides itself at the moment and appears once it has something to show."
+BAR_FOLDER_HIDING="Night Light" BAR_FOLDER_ENTRY='"example.plugins"' run release example.plugins omarchy.clock before --from 0 --entry-env
+check "exit 0" "$?" 0
+check "it is on the bar" "$(q '[.bar.layout.right[] | select(.id == "example.plugins")] | length')" 1
+check "one notification, with the title of the tile" "$(said)" "notify-send|-a|Bar Folder|--|Night Light is on the bar|$HIDES|"
+check "the title is on no other command line, and in no log" "$(tr '\0' '\n' <"$T/argv.log" | grep -c "Night Light")/$(grep -c "Night Light" "$T/logger.log" 2>/dev/null || true)" 1/0
+fixture_d
+BAR_FOLDER_HIDING="--help <b>&amp; \$HOME" run release example.plugins
+check "a title is text, whatever it looks like" "$(said)" "notify-send|-a|Bar Folder|--|--help <b>&amp; \$HOME is on the bar|$HIDES|"
+fixture_d
+run release example.plugins
+check "a widget that shows itself needs none" "$(said)" ""
+fixture_d
+BAR_FOLDER_HIDING="Night Light" run release example.plugins --from 1
+check "a release that failed says only that" "$(refused $?) $(said | grep -c "is on the bar") $(said | grep -c "Could not put example.plugins back on the bar")" "yes 0 1"
+fixture_d
+BAR_FOLDER_HIDING="Night Light" run reorder example.plugins 2
+BAR_FOLDER_HIDING="Night Light" run absorb omarchy.clock
+check "inside the folder it has its tile" "$(said)" ""
 
 echo "== bad dragged tiles change nothing"
 fixture_d

@@ -32,6 +32,9 @@
 #     moves nothing rather than another instance with other settings.
 #   - `release ... <nth>` lands next to the nth bar entry (from 0, in bar order)
 #     with the anchor id.
+#   - With $BAR_FOLDER_HIDING, `release` shows a notification that the widget is
+#     on the bar but hides itself there at the moment. The variable holds the
+#     title of the tile.
 #   - `put-back` waits until the bar has dropped the folder's entry, which
 #     $BAR_FOLDER_ENTRY holds as it was, and then puts the widgets inside where
 #     the folder was. <count> is how many folders the bar held before: while it
@@ -79,6 +82,10 @@ export OMARCHY_PATH="${OMARCHY_PATH:-/usr/share/omarchy}"
 sent=${BAR_FOLDER_ENTRY:-}
 for piece in BAR_FOLDER_ENTRY_{2..9}; do sent+=${!piece:-}; done
 unset BAR_FOLDER_ENTRY BAR_FOLDER_ENTRY_{2..9}
+
+# Set by the folder when what is dragged out shows nothing on the bar for now.
+hiding=${BAR_FOLDER_HIDING:-}
+unset BAR_FOLDER_HIDING
 
 # As in omarchy-shell-config, which defines it again: for errors found before
 # it is sourced.
@@ -545,6 +552,13 @@ log_errors() {
   if command -v logger >/dev/null 2>&1; then journal_lines | logger -t bar-folder; else cat >/dev/null; fi
 }
 
+# notify <title> <text>. After `--` no title passes for an option.
+notify() {
+  if command -v notify-send >/dev/null 2>&1; then
+    notify-send -a "Bar Folder" -- "$1" "$2" >/dev/null 2>&1 || true
+  fi
+}
+
 command=${1:-}
 shift || true
 
@@ -561,8 +575,9 @@ set -e
 # A change that no longer applies was left out on purpose.
 if ((status != 0 && status != LEFT_OUT)); then
   if [[ $command == put-back ]]; then name_lost_icons 2> >(log_errors); fi
-  if command -v notify-send >/dev/null 2>&1; then
-    notify-send -a "Bar Folder" "Bar Folder" "$(notice "${1:-}")" >/dev/null 2>&1 || true
-  fi
+  notify "Bar Folder" "$(notice "${1:-}")"
+# The folder had a tile for it, and the bar shows nothing for now.
+elif [[ $status == 0 && $command == release && -n $hiding ]]; then
+  notify "$hiding is on the bar" "It hides itself at the moment and appears once it has something to show."
 fi
 exit "$status"
