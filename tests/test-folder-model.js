@@ -57,7 +57,7 @@ function load(folder) {
   const resolved = M.finishRun(set, set, answer(set))
   const tiles = M.tiles(items, resolved)
   const hosts = M.hostSpecs(tiles).map((spec) => {
-    const [key, id] = JSON.parse(spec)
+    const { key, id } = JSON.parse(spec)
     return { key, id }
   })
   return { memo, items, set, resolved, tiles, hosts }
@@ -180,7 +180,7 @@ console.log("== a tile dragged out while its widget still runs")
   check("the leaving widget reads nothing (keeps what it had)", M.settingsFor(items, after.widgetSettings, display.key), null)
   check("and its saves are dropped", saveJob(items, after.widgetSettings, display.key, { scale: 9 }), null)
   check("the stopwatch keeps its key and settings", M.settingsFor(items, after.widgetSettings, stopwatch.key), STOPWATCH)
-  check("only the leaving widget goes", M.hostSpecs(M.tiles(items, state.resolved)).map((spec) => JSON.parse(spec)[1]), ["example.stopwatch"])
+  check("only the leaving widget goes", M.hostSpecs(M.tiles(items, state.resolved)).map((spec) => JSON.parse(spec).id), ["example.stopwatch"])
 }
 
 console.log("== a resolver run that ends after the ids changed")
@@ -204,7 +204,7 @@ console.log("== a resolver run that ends after the ids changed")
   check("the widgets already there stay", M.hostSpecs(tiles).filter((spec) => M.hostSpecs(state.tiles).indexOf(spec) !== -1).length, 2)
   const swapped = M.finishRun(current, current, answer(current, { "example.display": { pluginId: "local.display", url: "file:///plugins/local.display/Widget.qml" } }))
   check("a tile that comes to resolve to another plugin gets a new widget",
-    M.hostSpecs(M.tiles(items, swapped)).filter((spec) => M.hostSpecs(tiles).indexOf(spec) === -1).map((spec) => JSON.parse(spec).slice(1, 3)),
+    M.hostSpecs(M.tiles(items, swapped)).filter((spec) => M.hostSpecs(tiles).indexOf(spec) === -1).map((spec) => [JSON.parse(spec).id, JSON.parse(spec).pluginId]),
     [["example.display", "local.display"]])
 }
 
@@ -324,13 +324,140 @@ console.log("== keys and lists")
   check("a QML list is read like an array", M.folderItems(qmlList, {}).map((item) => [item.id, item.own]), [["example.b", false], ["example.c", true]])
   check("a string is no list", M.folderItems("example.a", {}), [])
   check("the ids to resolve: sorted, once, without empty ones", M.idSet(M.folderItems(["b", "a", "", "b", { x: 1 }], {})), '["a","b"]')
-  check("an id the answer misses fails to load", M.resolution('["a","b"]', [{ id: "a", url: "file:///a" }]).b, { id: "b", pluginId: "b", url: "", name: "b", builtin: false, serviceUrl: "", manifest: null })
+  check("an id the answer misses fails to load", M.resolution('["a","b"]', [{ id: "a", url: "file:///a" }]).b, { id: "b", pluginId: "b", url: "", name: "b", builtin: false, firstParty: false, clonedFrom: "", loader: false, serviceUrl: "", panelUrl: "", keepLoaded: false, manifest: null, barOnly: false })
   check("an answer that is not a list fails every tile", [M.resolution('["a"]', { a: 1 }).a.url, M.resolution('["a"]', null).a.url], ["", ""])
   check("records of ids not asked for are left out", Object.keys(M.resolution('["a"]', [{ id: "a" }, { id: "z" }])), ["a"])
   check("an id like __proto__ is just an id", Object.keys(M.resolution('["__proto__"]', [])), ["__proto__"])
   const odd = M.folderItems(["constructor"], {})
   check("widgetSettings are read as own fields only", M.settingsFor(odd, {}, odd[0].key), {})
   check("key order does not change an entry", M.entryJson({ b: 1, a: [{ d: 2, c: 3 }] }), M.entryJson({ a: [{ c: 3, d: 2 }], b: 1 }))
+}
+
+console.log("== a failed lookup is no answer")
+{
+  check("an error exit, broken output and no list are no answer", [M.parseAnswer(1, "[]"), M.parseAnswer(-1, ""), M.parseAnswer(0, "[{"), M.parseAnswer(0, "{}")], [null, null, null, null])
+  check("a list is one", M.parseAnswer(0, '[{"id":"a"}]'), [{ id: "a" }])
+  const known = M.resolution('["a","b"]', [{ id: "a", url: "file:///a", firstParty: true }, { id: "b", url: "file:///b" }])
+  const kept = M.keptResolution('["a","c"]', known)
+  check("what the folder knew holds", kept.a, known.a)
+  check("an unknown id is a tile that failed to load", [kept.c.url, Object.keys(kept).sort()], ["", ["a", "c"]])
+  check("it asks again a few times, later each time", [1, 2, 3, 4, 5].map(M.retryDelay), [1000, 5000, 20000, 60000, 0])
+}
+
+console.log("== the folder's entry for put-back")
+{
+  const widgets = ["example.a", { id: "example.b", n: 1 }, "example.c"]
+  const settings = { "example.a": { x: 1 }, "example.gone": { y: 1 } }
+  const items = M.folderItems(widgets, {})
+  check("its tiles and their settings, nothing else", M.entryWithTiles("f", items, settings, M.saveQueue()), { id: "f", widgets: widgets, widgetSettings: { "example.a": { x: 1 } } })
+  let q = M.queueSave(M.saveQueue(), items[0].key, { x: 2 })
+  q = M.queueSave(q, items[1].key, { n: 2 })
+  check("with what the widgets saved last", M.entryWithTiles("f", items, settings, q), { id: "f", widgets: ["example.a", { id: "example.b", n: 2 }, "example.c"], widgetSettings: { "example.a": { x: 2 } } })
+}
+
+console.log("== what a plugin inside has besides its widget")
+{
+  const answer = [
+    { id: "a", url: "file:///a/W.qml" },
+    { id: "b", url: "file:///b/W.qml", serviceUrl: "file:///b/S.qml", keepLoaded: true, manifest: { id: "b" } },
+    { id: "c", url: "file:///c/W.qml", panelUrl: "file:///c/P.qml", keepLoaded: true, manifest: { id: "c" } },
+    { id: "d", url: "file:///d/W.qml", serviceUrl: "https://example.org/S.qml", panelUrl: "/d/P.qml" },
+    { id: "omarchy.x", pluginId: "me.x", clonedFrom: "omarchy.x", url: "file:///x/W.qml", serviceUrl: "file:///x/S.qml", panelUrl: "file:///x/P.qml" },
+    { id: "omarchy.media", firstParty: true, url: "file:///m/W.qml", barOnly: true }]
+  const ids = answer.map((r) => r.id)
+  const tiles = M.tiles(M.folderItems(ids.concat([{ id: "b", n: 1 }]), {}), M.resolution(JSON.stringify(ids), answer))
+  const hosted = M.hostedPlugins(tiles, { right: ["z"] })
+  check("only plugins with a service or a panel, each once", Object.keys(hosted), ["b", "c", "me.x"])
+  check("a service that stays through a reload", hosted.b, { id: "b", clonedFrom: "", serviceUrl: "file:///b/S.qml", panelUrl: "", keepLoaded: true, manifest: { id: "b" } })
+  check("a clone goes by its own id", [hosted["me.x"].id, hosted["me.x"].clonedFrom], ["omarchy.x", "omarchy.x"])
+  check("nothing for a plugin the shell runs itself", Object.keys(M.hostedPlugins(tiles, { left: [], tray: [{ id: "b", n: 1 }] })), ["c", "me.x"])
+  check("nothing without tiles", [Object.keys(M.hostedPlugins(null, null)), M.panelSpecs({})], [[], []])
+  check("the panels, in a fixed order", M.panelSpecs(hosted).map((spec) => JSON.parse(spec)),
+    [{ pluginId: "c", url: "file:///c/P.qml", keepLoaded: true }, { pluginId: "me.x", url: "file:///x/P.qml", keepLoaded: false }])
+  check("a widget that works only on the bar says so", tiles.filter((tile) => tile.barOnly).map((tile) => tile.id), ["omarchy.media"])
+}
+
+console.log("== the bar's configuration as a plugin inside sees it")
+{
+  const folder = { id: "f", widgets: ["a", "omarchy.x", { id: "a", n: 2 }], widgetSettings: { a: { n: 1, id: "z" }, "omarchy.x": { m: 1 } } }
+  const config = { position: "top", layout: { left: ["l"], right: [{ id: "r" }, folder, { id: "s" }, { id: "f", widgets: ["a"] }] } }
+  const before = JSON.stringify(config)
+  const text = M.barConfigJson(config, config.layout)
+  const seen = M.barConfigFor(text, "f", "a", "a")
+  check("its own widgets come right after the folder, with their settings", seen.layout.right.map((entry) => entry.id === "a" ? entry : entry.id),
+    ["r", "f", { id: "a", n: 1 }, { id: "a", n: 2 }, "s", "f"])
+  check("the rest stays, and the real one is not touched", [seen.position, seen.layout.left, JSON.stringify(config) === before], ["top", ["l"], true])
+  check("a clone finds its settings under its own id", M.barConfigFor(text, "f", "omarchy.x", "me.x").layout.right[2], { id: "me.x", m: 1 })
+  check("nothing of other widgets is added", M.barConfigFor(text, "f", "q", "q").layout.right.length, 4)
+  check("odd configurations", ["", M.barConfigJson(null, null), M.barConfigJson({ layout: "x" }, null), M.barConfigJson({ layout: { right: ["f"] } }, "x")].map((odd) => M.barConfigFor(odd, "f", "a", "a")),
+    [{}, {}, { layout: "x" }, { layout: { right: ["f"] } }])
+  check("the layout is the one the bar shows, not the shell's copy of an earlier one", M.barConfigFor(M.barConfigJson({ position: "top", layout: { right: ["f", "a"] } }, { right: [{ id: "f", widgets: ["a"] }] }), "f", "a", "a"),
+    { position: "top", layout: { right: [{ id: "f", widgets: ["a"] }, { id: "a" }] } })
+  check("a new copy of the same is no change", M.barConfigJson(config, config.layout) === M.barConfigJson(JSON.parse(before), JSON.parse(before).layout), true)
+  check("what is on the bar itself", ["l", "a", "f", "constructor", ""].map((id) => M.onBar(config.layout, id)), [true, false, true, false, false])
+  check("and in an odd layout nothing is", [M.onBar(null, "a"), M.onBar({ right: "a" }, "a"), M.onBar("a", "a")], [false, false, false])
+}
+
+console.log("== a plugin's own entry points")
+{
+  const manifest = { id: "a", __sourceDir: "/home/me/My plugins/a#1/", entryPoints: { panel: "ui/Panel 1.qml", bad: "../x.qml", odd: 1 } }
+  check("their URLs", M.entryPointUrl(manifest, "panel"), "file:///home/me/My%20plugins/a%231/ui/Panel%201.qml")
+  check("none outside its folder, and none it does not have", ["bad", "odd", "service", "constructor", ""].map((kind) => M.entryPointUrl(manifest, kind)), ["", "", "", "", ""])
+  check("none without a manifest", M.entryPointUrl(null, "panel"), "")
+}
+
+console.log("== the folder a hotkey means")
+{
+  const at = (open, focused) => M.pickCopy(["DP-1", "DP-2", "DP-3"].map((screen, i) => ({ screen, open: open.includes(i) })), focused)
+  check("the one that is open, wherever the focus is", [at([2], "DP-1"), at([1], "")], [2, 1])
+  check("else the one on the monitor with the focus", [at([], "DP-2"), at([], "DP-3")], [1, 2])
+  check("of several open ones, the one with the focus", at([0, 2], "DP-3"), 2)
+  check("the first when the focus is unknown or has no bar", [at([], ""), at([], null), at([], "HDMI-1"), at([1, 2], "DP-1")], [0, 0, 0, 1])
+  check("a folder that is gone does not count", [M.pickCopy([null, { screen: "DP-2" }], "DP-1"), M.pickCopy([null], "x"), M.pickCopy(null, "x")], [1, -1, -1])
+}
+
+console.log("== what a widget inside may ask the shell for")
+{
+  const third = { id: "x.y", pluginId: "x.y", firstParty: false, clonedFrom: "" }
+  const clone = { id: "omarchy.audio", pluginId: "me.audio", firstParty: false, clonedFrom: "omarchy.audio" }
+  check("itself under every id it goes by", ["omarchy.audio", "me.audio", "x.y", ""].map((id) => M.isSelf(clone, id)), [true, true, false, false])
+  check("also a clone that is inside under its own id", ["omarchy.audio", "me.audio", "omarchy.media"].map((id) => M.isSelf({ ...clone, id: "me.audio" }, id)), [true, true, false])
+  check("a third-party widget opens no other plugin", ["summon", "hide", "toggle"].map((m) => M.mayCall(third, m, "omarchy.menu")), [false, false, false])
+  check("a built-in may", M.mayCall({ firstParty: true }, "toggle", "omarchy.menu"), true)
+  check("a clone opens what its original opens, no more", [M.mayCall(clone, "summon", "omarchy.osd"), M.mayCall(clone, "hide", "omarchy.osd"), M.mayCall(clone, "summon", "omarchy.menu")], [true, false, false])
+  check("an odd source gives no right", M.mayCall({ clonedFrom: "constructor" }, "summon", "omarchy.osd"), false)
+}
+
+console.log("== dragging between the bar and the folder")
+{
+  check("custom modules are told apart", [{ id: "a", type: "command" }, { id: "a", exec: "date" }, { id: "a", source: "A.qml" }, { id: "a", type: "" }, "a"].map(M.isCustomModule), [true, true, true, false, false])
+  const layout = { left: [{ id: "s" }], right: [{ id: "s" }, "a", { id: "s" }, { id: "t", n: 1, m: 2 }, "t"] }
+  check("equal entries are counted by their place", [0, 1, 2].map((n) => M.entryPosition(layout, "right", { id: "s" }, n)), [1, 2, -1])
+  check("entries with other settings are told apart by them", [M.entryPosition(layout, "right", { m: 2, id: "t", n: 1 }, 0), M.entryPosition(layout, "right", { id: "t" }, 0)], [0, 1])
+  check("an entry the layout does not hold has no place", [M.entryPosition(layout, "right", { id: "t", n: 9 }, 0), M.entryPosition({ right: "s" }, "right", "s", 0), M.entryPosition(null, "right", "s", 0)], [-1, -1, -1])
+  check("the place of the folder itself", [M.entryPlace(layout, "right", "s", 1), M.entryPlace(layout, "left", "s", 0), M.entryPlace(layout, "center", "s", 0)], [{ index: 2, count: 3 }, { index: 0, count: 3 }, { index: -1, count: 3 }])
+  const before = M.iconArea(100, 0, 24, 26, false)
+  const after = M.iconArea(127, 0, 24, 26, false)
+  const point = { x: 120, y: 10 }
+  check("both halves of the icon count", [M.dropArea(null, before, { x: 101, y: 10 }), M.dropArea(null, before, { x: 123, y: 10 })], [before, before])
+  check("and still do when the bar moves the icon away", M.dropArea(before, after, point), before)
+  check("until the pointer leaves it", M.dropArea(before, after, { x: 90, y: 10 }), null)
+  const passing = M.iconArea(112, 0, 24, 26, false)
+  check("an icon that still moves under the pointer does not", M.dropArea(passing, before, point, false), passing)
+  check("where it comes to rest there does", M.dropArea(passing, before, point, true), before)
+  check("an icon at rest elsewhere changes nothing", [M.dropArea(before, after, point, true), M.dropArea(null, after, point, true)], [before, null])
+  check("whether it moved since the look before", [M.samePlace(before, M.iconArea(100.4, 0, 24, 26, false)), M.samePlace(before, M.iconArea(101, 0, 24, 26, false)),
+    M.samePlace(before, M.iconArea(100, 1, 24, 26, false)), M.samePlace(before, null)], [true, false, false, false])
+  check("on a vertical bar the tolerance is across it", M.iconArea(0, 100, 26, 24, true), { x: -13, y: 100, width: 52, height: 24 })
+
+  check("an entry travels in one variable", M.entryEnvironment('{"id":"a"}'), { BAR_FOLDER_ENTRY: '{"id":"a"}' })
+  const long = "x" + "\ud83d\ude00".repeat(45000) + "\u00e4".repeat(40000) + "\u20ac".repeat(20000)
+  const pieces = M.entryEnvironment(long)
+  check("a longer one goes on in the next", Object.keys(pieces), ["BAR_FOLDER_ENTRY", "BAR_FOLDER_ENTRY_2", "BAR_FOLDER_ENTRY_3"])
+  check("nothing of it is lost", Object.values(pieces).join("") === long, true)
+  check("no piece is larger than one variable may be, or ends within a character", Object.values(pieces)
+    .every(piece => Buffer.byteLength(piece) <= 120000 && Buffer.from(piece).toString() === piece), true)
+  check("nine pieces are the most", [Object.keys(M.entryEnvironment("x".repeat(9 * 120000))).length, M.entryEnvironment("x".repeat(9 * 120000 + 1))], [9, null])
 }
 
 console.log("passed=" + pass + " failed=" + fail)

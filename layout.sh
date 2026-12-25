@@ -9,6 +9,7 @@
 #   layout.sh reorder <id> <index> [--from <i>] [--entry-env]  move a tile inside the folder
 #   layout.sh settings <id> --from <i>                         save a tile's inline settings (JSON on stdin, see below)
 #   layout.sh release-all                                      put every widget back on the bar (before uninstalling)
+#   layout.sh put-back <section> <index> <count>               the folder icon was pulled off the bar: put its widgets there
 #
 # The folder entry lists its tiles in `widgets`. A plain id is a widget whose
 # inline bar settings live in widgetSettings[id], as in earlier versions. A
@@ -21,6 +22,8 @@
 #     $BAR_FOLDER_ENTRY. It is never taken from the command line, which other
 #     local accounts can read in /proc. Without the flag the first entry with
 #     the id moves.
+#   - One variable takes 128 KiB at most, so a longer $BAR_FOLDER_ENTRY goes on
+#     in $BAR_FOLDER_ENTRY_2, up to $BAR_FOLDER_ENTRY_9.
 #   - `--from <i>` names the tile by its position in `widgets`, so the right
 #     one of several instances moves; without it the first tile with the id.
 #     With `--entry-env` (release, reorder) $BAR_FOLDER_ENTRY holds the tile
@@ -29,6 +32,14 @@
 #     moves nothing rather than another instance with other settings.
 #   - `release ... <nth>` lands next to the nth bar entry (from 0, in bar order)
 #     with the anchor id.
+#   - `put-back` waits until the bar has dropped the folder's entry, which
+#     $BAR_FOLDER_ENTRY holds as it was, and then puts the widgets inside where
+#     the folder was. <count> is how many folders the bar held before: while it
+#     still holds that many, nothing is changed.
+#   - A custom module of the bar (an entry with `type`, `exec` or `source`) is
+#     no widget of a plugin and cannot go into the folder. Neither can a widget
+#     that works only on the bar, as resolve-widgets.sh tells: that one exits
+#     with 66, and the notification says why.
 #   - `settings` saves the inline settings a widget inside the folder saved,
 #     as a change of that one tile in the current shell.json, under the same
 #     lock as every layout change. Standard input holds one JSON object,
@@ -44,16 +55,30 @@
 #     holds.
 #
 # Inline bar settings travel along both ways. Built-in tiles (builtin.*) have
-# no bar widget, so releasing one just removes it. Nothing here runs unless
-# the user drags something or confirms first-run setup, or a widget inside the
-# folder saves its settings. A failed command leaves shell.json as it was,
-# logs why to the user journal (journalctl --user -t bar-folder) and shows a
-# notification. Only the first folder entry of the bar layout is ever read or
-# changed.
+# no bar widget, so releasing one just removes it. Entries of the bar that were
+# not dragged stay as they are, also when they equal the one that moves. Nothing
+# here runs unless the user drags something or confirms first-run setup, or a
+# widget inside the folder saves its settings. A failed command leaves
+# shell.json as it was, logs why to the user journal (journalctl --user -t
+# bar-folder) and shows a notification. Only the first folder entry of the bar
+# layout is ever read or changed.
 
 set -euo pipefail
 
 FOLDER_ID="io.github.arikisonfire.bar-folder"
+
+here=${BASH_SOURCE[0]%/*}
+[[ $here != "${BASH_SOURCE[0]}" ]] || here=.
+
+# Omarchy's session sets it; a terminal outside of it (SSH, say) may not.
+export OMARCHY_PATH="${OMARCHY_PATH:-/usr/share/omarchy}"
+
+# The entry in $BAR_FOLDER_ENTRY and the variables that go on with it. It stays
+# in this shell and reaches jq through a pipe (printf is a builtin): no command
+# starts with a variable of that length.
+sent=${BAR_FOLDER_ENTRY:-}
+for piece in BAR_FOLDER_ENTRY_{2..9}; do sent+=${!piece:-}; done
+unset BAR_FOLDER_ENTRY BAR_FOLDER_ENTRY_{2..9}
 
 # As in omarchy-shell-config, which defines it again: for errors found before
 # it is sourced.
@@ -66,13 +91,23 @@ valid_id() {
   [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && $1 != *..* && $1 != "$FOLDER_ID" ]]
 }
 
+# Anything on the bar can be the place next to which a tile lands, also a
+# custom module, whose id may be any text.
 valid_anchor() {
-  [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && $1 != *..* ]]
+  [[ -n $1 && $1 != *[[:cntrl:]]* ]]
 }
 
+# jq repeats values from shell.json in its own error messages, so only errors
+# raised here, which start with this mark, reach the journal word for word (see
+# log_errors).
 HELPERS='
+  def stop($why): error("bar-folder: " + $why);
   def entry_id: if type == "object" then (.id // "" | tostring) else tostring end;
   def as_object: if type == "object" then . else {id: tostring} end;
+  def object_or($else): if type == "object" then . else $else end;
+  # What the bar takes for a custom module (BarModel.customModuleType).
+  def is_custom: type == "object"
+    and ([.type, .exec, .source] | any(.[]; . != null and . != false and . != "" and . != 0));
   # Every section that holds widgets, in bar order (Omarchy 4.5), then any
   # section this script does not know yet.
   def sections:
@@ -81,27 +116,36 @@ HELPERS='
     | ($known | map(. as $s | select($have | index($s) != null))) + ($have - $known);
   def bar_entries:
     sections[] as $s | .bar.layout[$s] | to_entries[] | {section: $s, index: .key, entry: .value};
-  def each_section(f):
-    .bar.layout |= with_entries(.value |= (if type == "array" then f else . end));
   def insert_at($item; $index):
     if $index < 0 or $index > length then . + [$item] else .[:$index] + [$item] + .[$index:] end;
   # Only the first folder entry counts, for reading and for writing alike.
   def folder_location: first(bar_entries | select(.entry | entry_id == $folder) | [.section, .index]) // null;
+  def folder_count: [bar_entries | select(.entry | entry_id == $folder)] | length;
   def folder_entry: first(bar_entries | select(.entry | entry_id == $folder) | .entry | as_object) // null;
   def folder_update(f):
     folder_location as $f
     | if $f == null then . else .bar.layout[$f[0]][$f[1]] |= (as_object | f) end;
-  def require_folder: if folder_location == null then error("Bar Folder is not on the bar") else . end;
-  def folder_widgets: (folder_entry // {}) | .widgets | if type == "array" then . else [] end;
+  def require_folder: if folder_location == null then stop("Bar Folder is not on the bar") else . end;
+  # The tiles of a folder entry. Anything but a list, which only an edit by
+  # hand can leave there, counts as none, as in the folder itself.
+  def tile_list: .widgets | if type == "array" then . else [] end;
+  def folder_widgets: (folder_entry // {}) | tile_list;
   def has_plain($id): folder_widgets | any(.[]; type == "string" and . == $id);
   def first_location($id): first(bar_entries | select(.entry | entry_id == $id) | [.section, .index]) // null;
+  # The same without custom modules, which may have the id of a widget.
+  def widget_location($id):
+    first(bar_entries | select(.entry | entry_id == $id and (is_custom | not)) | [.section, .index]) // null;
+  # The dragged entry. The bar has just put it next to the folder icon, so of
+  # several equal ones (two spacers, say) it is the one nearest to that.
   def entry_location($id; $entry):
-    first(bar_entries | select((.entry | entry_id == $id) and ((.entry | as_object) == $entry)) | [.section, .index]) // null;
+    folder_location as $f
+    | [bar_entries | select((.entry | entry_id == $id) and ((.entry | as_object) == $entry)) | [.section, .index]] as $all
+    | ($all | map(select(.[0] == $f[0])) | min_by((.[1] - $f[1]) | fabs)) // $all[0];
   def settings_at($p): .bar.layout[$p[0]][$p[1]] | if type == "object" then del(.id) else {} end;
   def drop_at($p): .bar.layout[$p[0]] |= del(.[$p[1]]);
   # widgetSettings[$id] belongs to the plain id; nothing stale may outlive it.
   def set_settings($id; $inline):
-    (.widgetSettings | if type == "object" then . else {} end) as $all
+    (.widgetSettings | object_or({})) as $all
     | if ($inline | length) > 0 then .widgetSettings = ($all + {($id): $inline})
       elif .widgetSettings != null then .widgetSettings = ($all | del(.[$id]))
       else . end;
@@ -117,12 +161,17 @@ HELPERS='
   def tile_entry($host; $tile):
     if ($tile | type) == "object" then {id: ($tile | entry_id)} + ($tile | del(.id))
     else
-      ((($host.widgetSettings // {})[$tile | entry_id] // {}) | if type == "object" then del(.id) else {} end) as $saved
+      ($host.widgetSettings | object_or({}) | .[$tile | entry_id] | object_or({}) | del(.id)) as $saved
       | {id: ($tile | entry_id)} + $saved
     end;
-  # Putting a widget back never wipes other instances of the same widget:
-  # only an exact duplicate of the entry goes first.
-  def without_equal_entry($entry): each_section(map(select(as_object != $entry)));
+  # The bar entries of every tile of a folder entry, in order. Tiles the folder
+  # draws itself (builtin.*) have none, and neither has anything that is no
+  # widget.
+  def bar_entries_of($host):
+    [($host | tile_list)[]
+     | select(type == "string" or (type == "object" and (.id | type) == "string"))
+     | select(entry_id | . != "" and (startswith("builtin.") | not))
+     | tile_entry($host; .)];
   # `settings`: the tile at position $from while it still holds $tile, else
   # the only tile equal to it; null when there is none, or more than one.
   def tile_at($tile; $from):
@@ -134,8 +183,7 @@ HELPERS='
   def tile_settings($i):
     folder_widgets[$i] as $t
     | if ($t | type) == "object" then $t | del(.id)
-      else (folder_entry.widgetSettings | if type == "object" then .[$t | entry_id] else null end)
-        | if type == "object" then . else {} end
+      else folder_entry.widgetSettings | object_or({}) | .[$t | entry_id] | object_or({})
       end;
   # What saving the settings $p.values of the tile $p.tile, which had
   # $p.expected, comes to: "write <i>" for the tile at <i>, "same" when it
@@ -158,8 +206,10 @@ HELPERS='
 
 # The largest settings payload `settings` takes, in bytes.
 SETTINGS_MAX=1048576
-# The exit status of a save that no longer applies and was left out.
+# The exit status of a change that no longer applies and was left out.
 LEFT_OUT=75
+# The exit status when a widget stays on the bar because it works only there.
+BAR_ONLY=66
 
 # `settings` reads its payload from stdin before it takes the lock, so a slow
 # writer never holds up other changes. The payload stays in this shell; jq
@@ -178,18 +228,57 @@ read_settings() {
   ' >/dev/null 2>&1 || fail "the saved settings of $id are not valid"
 }
 
+# $BAR_FOLDER_ENTRY as put-back gets it: the folder's own entry.
+check_sent_folder() {
+  [[ -n $sent ]] || fail "no folder entry in BAR_FOLDER_ENTRY"
+  printf '%s' "$sent" | jq -n -e --arg folder "$FOLDER_ID" '
+    [inputs] | length == 1 and (.[0] | type == "object" and .id == $folder)
+  ' >/dev/null 2>&1 || fail "the sent entry is not the folder's"
+}
+
+# Waits until the bar holds fewer than $count folders: it plays an animation
+# before it drops the entry of an icon pulled off it. A folder that stays keeps
+# its icons, so there is nothing to do.
+wait_until_gone() {
+  local tries gone=""
+  for ((tries = 0; tries < 25; tries++)); do
+    gone=$(jq --arg folder "$FOLDER_ID" --argjson count "$count" \
+      "$NORMALIZE | $HELPERS folder_count < \$count" "$(source_file)" 2>/dev/null) || gone=""
+    if [[ $gone == true ]]; then return 0; fi
+    sleep 0.2
+  done
+  [[ $gone == false ]] || fail "could not read shell.json"
+  echo "${0##*/}: the folder is still on the bar and keeps its icons" >&2
+  exit "$LEFT_OUT"
+}
+
+# Ends here for a widget that works only on the bar, or when nobody can tell.
+check_works_inside() {
+  local answer bar_only
+  valid_id "$1" || fail "invalid id: $1"
+  answer=$(BAR_FOLDER_WIDGETS="[\"$1\"]" BAR_FOLDER_LEAVING=$1 "$here/resolve-widgets.sh") || fail "could not look up $1"
+  bar_only=$(jq 'if type == "array" and length == 1 then .[0].barOnly == true else error("no answer") end' \
+    <<<"$answer") || fail "could not look up $1"
+  if [[ $bar_only == true ]]; then
+    echo "${0##*/}: $1 works only on the bar and stays there" >&2
+    exit "$BAR_ONLY"
+  fi
+}
+
 # With --entry-env, release and reorder get the dragged tile in
 # $BAR_FOLDER_ENTRY: as stored in `widgets`, so a plain id or an object with
 # that id. It only ever narrows down which tile may move (see tile_index).
 check_sent_tile() {
-  [[ -n ${BAR_FOLDER_ENTRY:-} ]] || fail "no dragged tile in BAR_FOLDER_ENTRY"
+  [[ -n $sent ]] || fail "no dragged tile in BAR_FOLDER_ENTRY"
   [[ $from != null ]] || fail "--entry-env needs --from"
-  jq -e --arg id "$id" '(if type == "object" then (.id // "" | tostring) else tostring end) == $id' \
-    <<<"$BAR_FOLDER_ENTRY" >/dev/null 2>&1 || fail "the dragged tile is not a $id tile"
+  printf '%s' "$sent" | jq -n -e --arg id "$id" '
+    [inputs] | length == 1 and (.[0] | (if type == "object" then (.id // "" | tostring) else tostring end) == $id)
+  ' >/dev/null 2>&1 || fail "the dragged tile is not a $id tile"
 }
 
 # Runs in a subshell, so the helper's own EXIT trap (it removes its temp file)
-# fires there and a failure here can still be reported below.
+# fires there and a failure here can still be reported below. Any command that
+# fails unexpectedly ends it.
 main() {
   local positional=() from=null from_env=false
   while (($#)); do
@@ -206,6 +295,7 @@ main() {
     shift
   done
   set -- ${positional[@]+"${positional[@]}"}
+  if [[ $from_env == false && $command != put-back ]]; then sent=""; fi
 
   source omarchy-shell-config
 
@@ -224,6 +314,21 @@ main() {
     read_settings
   fi
 
+  if [[ $command == put-back ]]; then
+    (($# == 3)) || fail "usage: put-back <section> <index> <count> (the folder's entry in BAR_FOLDER_ENTRY)"
+    section=$1
+    index=$2
+    count=$3
+    [[ $section =~ ^(left|centerBegin|center|centerEnd|right|tray)$ ]] || fail "invalid section: $section"
+    [[ $index =~ ^[0-9]{1,6}$ ]] || fail "invalid index: $index"
+    [[ $count =~ ^[1-9][0-9]{0,5}$ ]] || fail "invalid count: $count"
+    check_sent_folder
+    # Before the lock, which would hold up other changes meanwhile.
+    wait_until_gone
+  fi
+
+  if [[ $command == absorb ]]; then check_works_inside "${1:-}"; fi
+
   # Serialize edits: every command reads shell.json, changes it and writes it
   # back, and two quick drags would otherwise overwrite each other. The lock is
   # taken on the config directory itself, so no lock file is created.
@@ -236,13 +341,13 @@ main() {
       ids=$(if (($#)); then printf '%s\n' "$@"; fi | jq -R . | jq -s -c 'map(select(. != ""))')
       commit "$NORMALIZE | $HELPERS
         require_folder
-        | folder_update(.widgets = (.widgets // []))
+        | folder_update(.widgets = tile_list)
         | reduce \$ids[] as \$id (.;
             if (folder_widgets | any(.[]; entry_id == \$id)) then . else
-              first_location(\$id) as \$p
+              widget_location(\$id) as \$p
               | (if \$p == null then {} else settings_at(\$p) end) as \$inline
               | (if \$p == null then . else drop_at(\$p) end)
-              | folder_update(.widgets = ((.widgets // []) + [\$id]) | set_settings(\$id; \$inline))
+              | folder_update(.widgets = (tile_list + [\$id]) | set_settings(\$id; \$inline))
             end)
       " --arg folder "$FOLDER_ID" --argjson ids "$ids"
       ;;
@@ -254,22 +359,24 @@ main() {
       valid_id "$id" || fail "invalid id: $id"
       [[ $index =~ ^-?[0-9]+$ ]] || fail "invalid index: $index"
       if [[ $from_env == true ]]; then
-        [[ -n ${BAR_FOLDER_ENTRY:-} ]] || fail "no dragged entry in BAR_FOLDER_ENTRY"
-        jq -e --arg id "$id" 'type == "object" and (.id | type == "string") and .id == $id' \
-          <<<"$BAR_FOLDER_ENTRY" >/dev/null 2>&1 || fail "the dragged entry is not a $id entry"
+        [[ -n $sent ]] || fail "no dragged entry in BAR_FOLDER_ENTRY"
+        printf '%s' "$sent" | jq -n -e --arg id "$id" '
+          [inputs] | length == 1 and (.[0] | type == "object" and (.id | type) == "string" and .id == $id)
+        ' >/dev/null 2>&1 || fail "the dragged entry is not a $id entry"
       fi
       commit "$NORMALIZE | $HELPERS
         require_folder
-        | (if \$from_env then (\$ENV.BAR_FOLDER_ENTRY | fromjson) else null end) as \$entry
+        | \$sent[0] as \$entry
         | (if \$entry == null then first_location(\$id) else entry_location(\$id; \$entry) end) as \$p
-        | if \$p == null then error(\"\(\$id) is no longer on the bar\") else . end
+        | if \$p == null then stop(\"\(\$id) is no longer on the bar\") else . end
+        | if .bar.layout[\$p[0]][\$p[1]] | is_custom then stop(\"\(\$id) is a custom module of the bar\") else . end
         | settings_at(\$p) as \$inline
         | has_plain(\$id) as \$again
         | drop_at(\$p)
         | folder_update(
-            if \$again then .widgets = ((.widgets // []) | insert_at({id: \$id} + \$inline; \$index))
-            else .widgets = ((.widgets // []) | insert_at(\$id; \$index)) | set_settings(\$id; \$inline) end)
-      " --arg folder "$FOLDER_ID" --arg id "$id" --argjson index "$index" --argjson from_env "$from_env"
+            if \$again then .widgets = (tile_list | insert_at({id: \$id} + \$inline; \$index))
+            else .widgets = (tile_list | insert_at(\$id; \$index)) | set_settings(\$id; \$inline) end)
+      " --arg folder "$FOLDER_ID" --arg id "$id" --argjson index "$index" --slurpfile sent <(printf '%s' "$sent")
       ;;
 
     release)
@@ -285,17 +392,15 @@ main() {
       if [[ $from_env == true ]]; then check_sent_tile; fi
       commit "$NORMALIZE | $HELPERS
         (folder_entry // {}) as \$host
-        | (if \$from_env then (\$ENV.BAR_FOLDER_ENTRY | fromjson) else null end) as \$sent
-        | tile_index(\$id; \$from; \$sent) as \$i
-        | if \$i == null then error(\"\(\$id) is not in the folder there\") else . end
+        | tile_index(\$id; \$from; \$sent[0]) as \$i
+        | if \$i == null then stop(\"\(\$id) is not in the folder there\") else . end
         | (folder_widgets[\$i]) as \$tile
         | tile_entry(\$host; \$tile) as \$entry
         | folder_update(
-            .widgets = ((.widgets // []) | del(.[\$i]))
-            | if (\$tile | type) != \"object\" and .widgetSettings then .widgetSettings |= del(.[\$id]) else . end)
+            .widgets = (tile_list | del(.[\$i]))
+            | if (\$tile | type) != \"object\" then set_settings(\$id; {}) else . end)
         | if (\$id | startswith(\"builtin.\")) then . else
-            without_equal_entry(\$entry)
-            | ([bar_entries | select(.entry | entry_id == \$anchor) | [.section, .index]]) as \$anchors
+            ([bar_entries | select(.entry | entry_id == \$anchor) | [.section, .index]]) as \$anchors
             | (\$anchors[\$nth] // \$anchors[0] // null) as \$a
             | if \$a != null then
                 .bar.layout[\$a[0]] |= insert_at(\$entry; (if \$after then \$a[1] + 1 else \$a[1] end))
@@ -306,7 +411,7 @@ main() {
               end
           end
       " --arg folder "$FOLDER_ID" --arg id "$id" --arg anchor "$anchor" --argjson nth "$nth" \
-        --argjson from "$from" --argjson from_env "$from_env" \
+        --argjson from "$from" --slurpfile sent <(printf '%s' "$sent") \
         --argjson after "$([[ $side == after ]] && echo true || echo false)"
       ;;
 
@@ -315,17 +420,22 @@ main() {
       commit "$NORMALIZE | $HELPERS
         folder_entry as \$host
         | if \$host == null then . else
-            (folder_widgets
-              | map(select(type == \"string\" or (type == \"object\" and (.id | type) == \"string\")))
-              | map(select(entry_id | startswith(\"builtin.\") | not))) as \$tiles
-            | reduce \$tiles[] as \$tile (.;
-                tile_entry(\$host; \$tile) as \$entry
-                | without_equal_entry(\$entry)
-                | folder_location as \$f
-                | .bar.layout[\$f[0]] |= insert_at(\$entry; \$f[1]))
+            folder_location as \$f
             | folder_update(.widgets = [] | del(.widgetSettings))
+            | .bar.layout[\$f[0]] |= .[:\$f[1]] + bar_entries_of(\$host) + .[\$f[1]:]
           end
       " --arg folder "$FOLDER_ID"
+      ;;
+
+    put-back)
+      commit "$NORMALIZE | $HELPERS
+        \$sent[0] as \$host
+        | if folder_count >= \$count then stop(\"the folder is on the bar again\") else . end
+        | .bar.layout[\$section] = (.bar.layout[\$section] // []
+            | if type == \"array\" then .[:\$index] + bar_entries_of(\$host) + .[\$index:]
+              else stop(\"the bar section \(\$section) is no list\") end)
+      " --arg folder "$FOLDER_ID" --arg section "$section" --argjson index "$index" --argjson count "$count" \
+        --slurpfile sent <(printf '%s' "$sent")
       ;;
 
     reorder)
@@ -336,14 +446,13 @@ main() {
       [[ $index =~ ^[0-9]+$ ]] || fail "invalid index: $index"
       if [[ $from_env == true ]]; then check_sent_tile; fi
       commit "$NORMALIZE | $HELPERS
-        (if \$from_env then (\$ENV.BAR_FOLDER_ENTRY | fromjson) else null end) as \$sent
-        | tile_index(\$id; \$from; \$sent) as \$i
-        | if \$i == null then error(\"\(\$id) is not in the folder there\") else . end
+        tile_index(\$id; \$from; \$sent[0]) as \$i
+        | if \$i == null then stop(\"\(\$id) is not in the folder there\") else . end
         | folder_update(
-            (.widgets // []) as \$w
+            tile_list as \$w
             | .widgets = ((\$w | del(.[\$i])) | insert_at(\$w[\$i]; \$index)))
       " --arg folder "$FOLDER_ID" --arg id "$id" --argjson index "$index" --argjson from "$from" \
-        --argjson from_env "$from_env"
+        --slurpfile sent <(printf '%s' "$sent")
       ;;
 
     settings)
@@ -369,7 +478,7 @@ main() {
       [[ $at =~ ^[0-9]+$ ]] || fail "could not read shell.json"
       commit "$NORMALIZE | $HELPERS
         \$p[0] as \$p
-        | if settings_verdict(\$p) != \"write \(\$at)\" then error(\"shell.json changed while saving\") else . end
+        | if settings_verdict(\$p) != \"write \(\$at)\" then stop(\"shell.json changed while saving\") else . end
         | (\$p.values | del(.id)) as \$values
         | folder_update(
             if (.widgets[\$at] | type) == \"object\" then .widgets[\$at] = ({id: \$id} + \$values)
@@ -384,34 +493,76 @@ main() {
   esac
 }
 
-describe() {
-  local id=${1:-}
-  valid_anchor "$id" || id="a widget"
+# What the notification says about a command that ended with $status.
+notice() {
+  local id=${1:-} what
+  valid_id "$id" || id="a widget"
+  if ((status == BAR_ONLY)); then
+    echo "$id works only on the bar, so it stays there."
+    return
+  fi
+  if [[ $command == put-back ]]; then
+    echo "The folder left the bar, but its icons could not be put back. Which ones, and why: journalctl --user -t bar-folder"
+    return
+  fi
   case $command in
-    setup) echo "move the default icons into the folder" ;;
-    absorb) echo "move $id into the folder" ;;
-    release) echo "put $id back on the bar" ;;
-    release-all) echo "put the icons back on the bar" ;;
-    reorder) echo "move $id inside the folder" ;;
-    settings) echo "save the settings of $id" ;;
-    *) echo "change the bar layout" ;;
+    setup) what="move the default icons into the folder" ;;
+    absorb) what="move $id into the folder" ;;
+    release) what="put $id back on the bar" ;;
+    release-all) what="put the icons back on the bar" ;;
+    reorder) what="move $id inside the folder" ;;
+    settings) what="save the settings of $id" ;;
+    *) what="change the bar layout" ;;
   esac
+  echo "Could not $what. Nothing was changed. Details: journalctl --user -t bar-folder"
+}
+
+# The folder is gone, and nothing else names the icons that were inside.
+name_lost_icons() {
+  local ids
+  ids=$(printf '%s' "$sent" | jq -r '[.widgets[]? | if type == "object" then .id else . end | strings] | join(", ")' \
+    2>/dev/null) || return 0
+  echo "${0##*/}: was inside: $ids" >&2
+}
+
+# The journal may be read by other accounts (the groups adm, wheel and
+# systemd-journal), and jq names the values it stumbled over. Its messages are
+# kept back, apart from the ones above and two that hold no value: broken JSON,
+# which gives a line and a column, and a full disk.
+journal_lines() {
+  local line
+  while IFS= read -r line; do
+    case $line in
+      "jq: error"*": bar-folder: "*) printf '%s\n' "${0##*/}: ${line#*: bar-folder: }" ;;
+      "jq: parse error: "* | "jq: error: writing output failed: "*) printf '%s\n' "$line" ;;
+      jq:* | *"$FOLDER_ID"*) printf '%s\n' "${0##*/}: jq could not apply the change (its message is left out, it may hold settings)" ;;
+      *) printf '%s\n' "$line" ;;
+    esac
+  done
 }
 
 log_errors() {
-  if command -v logger >/dev/null 2>&1; then logger -t bar-folder; else cat >/dev/null; fi
+  if command -v logger >/dev/null 2>&1; then journal_lines | logger -t bar-folder; else cat >/dev/null; fi
 }
 
 command=${1:-}
 shift || true
 
-status=0
-(main "$@") 2> >(log_errors) || status=$?
+# Not as part of an `||` list or a condition: bash ignores `set -e` in all of
+# main there, and a change that could not be written would pass for done.
+set +e
+(
+  set -e
+  main "$@"
+) 2> >(log_errors)
+status=$?
+set -e
 
-# A save that no longer applies was left out on purpose (see `settings`).
-if ((status != 0 && status != LEFT_OUT)) && command -v notify-send >/dev/null 2>&1; then
-  notify-send -a "Bar Folder" "Bar Folder" \
-    "Could not $(describe "${1:-}"). Nothing was changed. Details: journalctl --user -t bar-folder" \
-    >/dev/null 2>&1 || true
+# A change that no longer applies was left out on purpose.
+if ((status != 0 && status != LEFT_OUT)); then
+  if [[ $command == put-back ]]; then name_lost_icons 2> >(log_errors); fi
+  if command -v notify-send >/dev/null 2>&1; then
+    notify-send -a "Bar Folder" "Bar Folder" "$(notice "${1:-}")" >/dev/null 2>&1 || true
+  fi
 fi
 exit "$status"

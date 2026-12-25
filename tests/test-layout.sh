@@ -57,7 +57,9 @@ check() { if [[ $2 == "$3" ]]; then ok "$1"; else bad "$1"; echo "       want: $
 refused() { if [[ $1 -ne 0 ]]; then echo yes; else echo no; fi; }
 q() { "$REAL_JQ" -c "$1" "$CFG"; }
 hash_cfg() { sha256sum <"$CFG"; }
-run() { "$LAYOUT" "$@" >/dev/null 2>&1; local rc=$?; sleep 0.2; return $rc; }
+# The pipe stays open until the script's log writer has ended too, so the logs
+# are complete afterwards.
+run() { "$LAYOUT" "$@" 2>&1 | cat >/dev/null; return "${PIPESTATUS[0]}"; }
 reset_logs() { rm -f "$T/argv.log" "$T/notify-send.log" "$T/logger.log" "$T/omarchy-shell.log"; }
 leaked() { cat "$T/argv.log" "$T/logger.log" 2>/dev/null | tr '\0' '\n' | grep -c -- "$CANARY"; }
 notified() { if [[ -s $T/notify-send.log ]]; then echo yes; else echo no; fi; }
@@ -150,6 +152,19 @@ fixture_c() {
 }
 EOF
 }
+
+# put-back while the folder stays on the bar only gives up after a while, so it
+# runs beside the other tests, with a HOME and shims of its own.
+mkdir -p "$T/bin2" "$T/home2/.config/omarchy"
+cp "$HELPER" "$T/bin2/omarchy-shell-config"
+for tool in notify-send omarchy-shell; do printf '#!/bin/bash\nexit 0\n' >"$T/bin2/$tool"; done
+printf '#!/bin/bash\ncat >/dev/null\n' >"$T/bin2/logger"
+chmod +x "$T/bin2/"*
+printf '{"bar":{"layout":{"right":[{"id":"%s","widgets":["example.one"]}]}}}\n' "$FOLDER" >"$T/home2/.config/omarchy/shell.json"
+stays_before=$(sha256sum <"$T/home2/.config/omarchy/shell.json")
+HOME="$T/home2" PATH="$T/bin2:$PATH" BAR_FOLDER_ENTRY='{"id":"'"$FOLDER"'","widgets":["example.one"]}' \
+  "$LAYOUT" put-back right 0 1 >/dev/null 2>&1 &
+stays_pid=$!
 
 echo "== absorb the dragged instance (entry in the environment)"
 fixture_a
@@ -259,7 +274,7 @@ check "no temp files left" "$(stray_tmp)" 0
 
 echo "== absorb without an entry moves only the first instance"
 fixture_a
-run absorb example.tray
+BAR_FOLDER_ENTRY='not read without the flag' run absorb example.tray
 check "exit 0" "$?" 0
 check "the other four stay" "$(q "$TRAY")" '["cloud","vault","dictation","*"]'
 check "settings of the first instance kept" "$(q "$(in_folder right) | .widgetSettings[\"example.tray\"].items")" '["vpn"]'
@@ -308,6 +323,15 @@ check "widgets" "$(q "$(in_folder right) | .widgets")" '["omarchy.audio","omarch
 check "settings kept" "$(q "$(in_folder right) | .widgetSettings[\"omarchy.audio\"]")" '{"showPercent":true}'
 check "bar emptied" "$(q '[.bar.layout.centerBegin[], .bar.layout.right[] | .id]')" "[\"$FOLDER\"]"
 
+echo "== first-run setup leaves a custom module with the id of a widget alone"
+write_config <<EOF
+{"bar": {"layout": {"right": [{"id": "omarchy.audio", "exec": "volume"}, {"id": "omarchy.audio", "showPercent": true}, {"id": "$FOLDER"}]}}}
+EOF
+run setup omarchy.audio
+check "exit 0" "$?" 0
+check "the module stays, the widget goes in" "$(q '[.bar.layout.right[0], (.bar.layout.right | length)]')" '[{"exec":"volume","id":"omarchy.audio"},2]'
+check "with its settings" "$(q "$(in_folder right) | [.widgets, .widgetSettings]")" '[["omarchy.audio"],{"omarchy.audio":{"showPercent":true}}]'
+
 echo "== release-all brings every instance back with its own settings"
 write_config <<EOF
 {"bar": {"layout": {"right": [{"id": "omarchy.audio"},
@@ -347,10 +371,8 @@ check "none left on the bar" "$(q '[.bar.layout.right[] | .id]')" "[\"$FOLDER\"]
 # place in `widgets` as --from.
 payload() { printf '{"tile":%s,"expected":%s,"values":%s}' "$1" "$2" "$3"; }
 save() {
-  printf '%s' "$3" | "$LAYOUT" settings "$1" --from "$2" >/dev/null 2>&1
-  local rc=$?
-  sleep 0.2
-  return $rc
+  printf '%s' "$3" | "$LAYOUT" settings "$1" --from "$2" 2>&1 | cat >/dev/null
+  return "${PIPESTATUS[1]}"
 }
 # How often a widget id is on the bar and in the folder together.
 count_id() {
@@ -543,6 +565,206 @@ write_config <<EOF
 EOF
 run absorb example.one
 check "a folder entry written as a plain id takes a widget" "$(q '.bar.layout.right')" "[{\"id\":\"$FOLDER\",\"widgets\":[\"example.one\"]}]"
+
+echo "== entries that equal the moved one stay on the bar"
+write_config <<EOF
+{"bar": {"layout": {"left": [{"id": "example.spacer"}], "right": [{"id": "example.spacer"},
+  {"id": "$FOLDER", "widgets": ["example.spacer", {"id": "example.spacer"}]}]}}}
+EOF
+run release example.spacer
+check "release: exit 0" "$?" 0
+check "none is lost" "$(count_id example.spacer)" 4
+run release-all
+check "release-all: exit 0" "$?" 0
+check "still none is lost" "$(count_id example.spacer)/$(q "$(in_folder right) | .widgets")" '4/[]'
+
+write_config <<EOF
+{"bar": {"layout": {"left": [{"id": "example.spacer"}], "right": [{"id": "example.spacer"}, {"id": "example.a"},
+  {"id": "$FOLDER", "widgets": []}, {"id": "example.spacer"}, {"id": "example.b"}, {"id": "example.spacer"}]}}}
+EOF
+BAR_FOLDER_ENTRY='{"id":"example.spacer"}' run absorb example.spacer -1 --entry-env
+check "absorb: exit 0" "$?" 0
+check "of equal entries the one beside the folder goes in" "$(q '[.bar.layout.left, .bar.layout.right | [.[] | .id]]')" "[[\"example.spacer\"],[\"example.spacer\",\"example.a\",\"$FOLDER\",\"example.b\",\"example.spacer\"]]"
+
+echo "== widgets and widgetSettings of a wrong type"
+write_config <<EOF
+{"bar": {"layout": {"right": [{"id": "example.one", "n": 1},
+  {"id": "$FOLDER", "widgets": "Zq7", "widgetSettings": ["Zq7"]}]}}}
+EOF
+run absorb example.one
+check "absorb: exit 0" "$?" 0
+check "the widget is the only tile" "$(q "$(in_folder right) | [.widgets, .widgetSettings]")" '[["example.one"],{"example.one":{"n":1}}]'
+# Short, as jq cuts long values off in its messages.
+check "the odd value is in no argv and no log" "$(CANARY=Zq7 leaked)" 0
+write_config <<EOF
+{"bar": {"layout": {"right": [{"id": "$FOLDER", "widgets": ["example.one"], "widgetSettings": "$CANARY"}]}}}
+EOF
+run release example.one
+check "release: exit 0" "$?" 0
+check "the widget is back on the bar" "$(q '[.bar.layout.right[] | .id]')" "[\"example.one\",\"$FOLDER\"]"
+check "canary in no argv and no log" "$(leaked)" 0
+
+echo "== jq's own messages stay out of the journal"
+# shellcheck disable=SC2034 # the function taken from the script reads FOLDER_ID
+filter() { (FOLDER_ID=$FOLDER; eval "$(sed -n '/^journal_lines() {/,/^}/p' "$LAYOUT")"; journal_lines); }
+check "a message that quotes a value is replaced" "$(printf 'jq: error (at <stdin>:3): string ("%s") and array ([]) cannot be added\n' "$CANARY" | filter | grep -c -- "$CANARY")" 0
+check "a full disk is named" "$(printf 'jq: error: writing output failed: No space left on device\n' | filter | grep -c 'No space left on device$')" 1
+check "our own reason stays" "$(printf 'jq: error (at <stdin>:3): bar-folder: example.one is no longer on the bar\n' | filter | grep -c 'example.one is no longer on the bar$')" 1
+
+echo "== a change that cannot be written is a failed one"
+mkdir -p "$T/no-mv" "$T/no-mktemp" "$T/no-helper"
+printf '#!/bin/bash\necho "mv: no" >&2\nexit 1\n' >"$T/no-mv/mv"
+printf '#!/bin/bash\necho "mktemp: no" >&2\nexit 1\n' >"$T/no-mktemp/mktemp"
+chmod +x "$T/no-mv/mv" "$T/no-mktemp/mktemp"
+printf 'return 1\n' >"$T/no-helper/omarchy-shell-config"
+for broken in no-mv no-mktemp no-helper; do
+  fixture_b
+  before=$(hash_cfg)
+  PATH="$T/$broken:$PATH" run absorb omarchy.audio
+  check "$broken: absorb fails" "$(refused $?)" yes
+  check "$broken: it says so" "$(notified)" yes
+  check "$broken: shell.json unchanged" "$(hash_cfg)" "$before"
+  check "$broken: no temp files left" "$(stray_tmp)" 0
+  reset_logs
+  PATH="$T/$broken:$PATH" save omarchy.network 0 "$(payload '"omarchy.network"' '{"showName":true}' '{"showName":false}')"
+  check "$broken: a saved setting counts as failed" "$?" 1
+  check "$broken: shell.json unchanged" "$(hash_cfg)" "$before"
+  check "$broken: no temp files left" "$(stray_tmp)" 0
+done
+
+echo "== custom modules: an anchor like any other, but no tile"
+write_config <<EOF
+{"bar": {"layout": {"right": [{"id": "my cmd", "exec": "date"}, {"id": "wetter_köln", "exec": "date"},
+  {"id": "example.cmd", "type": "command"}, {"id": "$FOLDER", "widgets": ["example.one", "example.two"]}]}}}
+EOF
+run release example.one "my cmd" after
+check "next to an id with a space: exit 0" "$?" 0
+run release example.two "wetter_köln" after
+check "next to an id with an umlaut: exit 0" "$?" 0
+check "both land there" "$(q '[.bar.layout.right[:4][] | .id]')" '["my cmd","example.one","wetter_köln","example.two"]'
+before=$(hash_cfg)
+BAR_FOLDER_ENTRY='{"id":"example.cmd","type":"command"}' run absorb example.cmd -1 --entry-env
+check "a custom module cannot go in" "$(refused $?)" yes
+check "shell.json unchanged" "$(hash_cfg)" "$before"
+
+echo "== widgets that work only on the bar"
+# A third-party menu, with an ordinary plugin beside it. Whether a built-in is
+# one of them depends on the Omarchy version, so stand-ins are used for those.
+PLUGINS="$HOME/.config/omarchy/plugins"
+mkdir -p "$PLUGINS/menu" "$PLUGINS/plain" "$T/omarchy/shell/plugins/updates" "$T/omarchy/shell/plugins/sound"
+manifest() { printf '{"schemaVersion":1,"id":"%s","name":"N","version":"1","kinds":["bar-widget"%s],"entryPoints":{"barWidget":"W.qml"%s}}' "$1" "${2:+,\"$2\"}" "${2:+,\"$2\":\"P.qml\"}"; }
+manifest example.menu menu >"$PLUGINS/menu/manifest.json"
+manifest example.plain >"$PLUGINS/plain/manifest.json"
+manifest omarchy.updates service >"$T/omarchy/shell/plugins/updates/manifest.json"
+manifest omarchy.sound >"$T/omarchy/shell/plugins/sound/manifest.json"
+write_config <<EOF
+{"bar": {"layout": {"right": [{"id": "example.menu"}, {"id": "example.plain"}, {"id": "omarchy.updates"}, {"id": "omarchy.sound"},
+  {"id": "$FOLDER", "widgets": []}]}}}
+EOF
+before=$(hash_cfg)
+for id in example.menu omarchy.updates; do
+  reset_logs
+  OMARCHY_PATH="$T/omarchy" run absorb "$id"
+  check "$id: exit 66" "$?" 66
+  check "$id: the notification says why" "$(tr '\0' '\n' <"$T/notify-send.log" | grep -c "^$id works only on the bar")" 1
+  check "$id: the journal too" "$(journal "$id works only on the bar")" 1
+done
+OMARCHY_PATH="$T/nowhere" run absorb example.plain
+check "nobody can tell without the built-in plugins: refused" "$(refused $?)" yes
+check "shell.json unchanged" "$(hash_cfg)" "$before"
+for id in example.plain omarchy.sound; do
+  OMARCHY_PATH="$T/omarchy" run absorb "$id"
+  check "$id goes in" "$?" 0
+done
+check "both are inside" "$(q "$(in_folder right) | .widgets")" '["example.plain","omarchy.sound"]'
+rm -r "$PLUGINS"
+
+echo "== put-back: the folder icon was pulled off the bar"
+HOST='{"id":"'"$FOLDER"'","widgets":["example.one",{"id":"example.two","n":1},"builtin.notifications"],"widgetSettings":{"example.one":{"note":"'"$CANARY"'"}}}'
+write_config <<EOF
+{"bar": {"layout": {"right": [{"id": "omarchy.audio"}, $HOST, {"id": "omarchy.clock"}]}}}
+EOF
+BAR_FOLDER_ENTRY=$HOST run put-back right 1 1 &
+pid=$!
+sleep 0.6
+check "it waits for the bar" "$(q '.bar.layout.right | length')" 3
+"$REAL_JQ" 'del(.bar.layout.right[1])' "$CFG" >"$T/next.json" && mv "$T/next.json" "$CFG"
+wait "$pid"
+check "exit 0" "$?" 0
+check "the widgets take the folder's place" "$(q '[.bar.layout.right[] | .id]')" '["omarchy.audio","example.one","example.two","omarchy.clock"]'
+check "with their settings" "$(q '[.bar.layout.right[1].note, .bar.layout.right[2].n]')" "[\"$CANARY\",1]"
+check "canary in no argv and no log" "$(leaked)" 0
+write_config <<EOF
+{"bar": {"layout": {"left": [{"id": "$FOLDER", "widgets": ["example.three"]}], "right": [{"id": "omarchy.audio"}]}}}
+EOF
+BAR_FOLDER_ENTRY=$HOST run put-back right 5 2
+check "one of two folders was pulled off: exit 0" "$?" 0
+check "its widgets are back, the other folder keeps its own" "$(q '[.bar.layout.right[] | .id]')/$(q "$(in_folder left) | .widgets")" '["omarchy.audio","example.one","example.two"]/["example.three"]'
+# The folder comes back while put-back waits for another change to end. The
+# lock is this shell's, so the command must not inherit it.
+printf '{"bar": {"layout": {"right": [{"id": "omarchy.audio"}]}}}\n' | write_config
+exec 8<"$HOME/.config/omarchy"
+flock 8
+BAR_FOLDER_ENTRY=$HOST run put-back right 1 1 8<&- &
+pid=$!
+for ((i = 0; i < 100; i++)); do
+  if grep -qa 'folder_count < ' "$T/argv.log" 2>/dev/null; then break; fi
+  sleep 0.05
+done
+sleep 0.4
+"$REAL_JQ" ".bar.layout.right += [$HOST]" "$CFG" >"$T/next.json" && mv "$T/next.json" "$CFG"
+before=$(hash_cfg)
+flock -u 8
+exec 8<&-
+wait "$pid"
+check "the folder is on the bar again by then: refused" "$(refused $?)" yes
+check "its widgets are not there twice" "$(hash_cfg)" "$before"
+check "the journal says so" "$(journal 'the folder is on the bar again')" 1
+write_config <<EOF
+{"bar": {"layout": {"left": [{"id": "$FOLDER", "widgets": ["example.three"]}], "right": [{"id": "omarchy.audio"}]}}}
+EOF
+before=$(hash_cfg)
+BAR_FOLDER_ENTRY='{"id":"example.other","widgets":["example.one"]}' run put-back right 0 2
+check "an entry of another widget is refused" "$(refused $?)" yes
+BAR_FOLDER_ENTRY=$HOST run put-back nowhere 0 2
+check "an unknown section is refused" "$(refused $?)" yes
+BAR_FOLDER_ENTRY=$HOST run put-back right 0
+check "without the count it is refused" "$(refused $?)" yes
+check "shell.json unchanged" "$(hash_cfg)" "$before"
+reset_logs
+PATH="$T/no-mv:$PATH" BAR_FOLDER_ENTRY=$HOST run put-back right 0 2
+check "its icons cannot be put back: it fails" "$(refused $?)" yes
+check "the notification does not call that nothing" "$(tr '\0' '\n' <"$T/notify-send.log" | grep -c "its icons could not be put back" || true)/$(tr '\0' '\n' <"$T/notify-send.log" | grep -c "Nothing was changed" || true)" 1/0
+check "the journal names them" "$(journal 'was inside: example.one, example.two, builtin.notifications')" 1
+check "canary in no argv and no log" "$(leaked)" 0
+
+echo "== an entry longer than one variable may be comes in pieces"
+LONG=$(head -c 250000 /dev/zero | tr '\0' x)
+ENTRY='{"id":"example.one","text":"'"$LONG"'","note":"'"$CANARY"'"}'
+in_pieces() { BAR_FOLDER_ENTRY=${1:0:120000} BAR_FOLDER_ENTRY_2=${1:120000:120000} BAR_FOLDER_ENTRY_3=${1:240000} run "${@:2}"; }
+printf '{"bar": {"layout": {"right": [%s, {"id": "%s", "widgets": ["example.one"]}]}}}\n' "$ENTRY" "$FOLDER" | write_config
+before=$(hash_cfg)
+BAR_FOLDER_ENTRY=${ENTRY:0:120000} BAR_FOLDER_ENTRY_3=${ENTRY:240000} run absorb example.one -1 --entry-env
+check "with a piece missing it is refused" "$(refused $?)" yes
+check "shell.json unchanged" "$(hash_cfg)" "$before"
+in_pieces "$ENTRY" absorb example.one -1 --entry-env
+check "into the folder: exit 0" "$?" 0
+check "with all of its settings" "$(q "$(in_folder right) | .widgets[1] | [.id, (.text | length), .note]")" "[\"example.one\",250000,\"$CANARY\"]"
+in_pieces "$ENTRY" reorder example.one 0 --from 1 --entry-env
+check "to the front: exit 0" "$?" 0
+in_pieces "$ENTRY" release example.one --from 0 --entry-env
+check "back to the bar: exit 0" "$?" 0
+check "with all of them again" "$(q '.bar.layout.right[0] | [.id, (.text | length), .note]')" "[\"example.one\",250000,\"$CANARY\"]"
+check "the tile with the same id stays" "$(q "$(in_folder right) | .widgets")" '["example.one"]'
+printf '{"bar": {"layout": {"right": [{"id": "omarchy.audio"}]}}}\n' | write_config
+in_pieces '{"id":"'"$FOLDER"'","widgets":['"$ENTRY"']}' put-back right 0 1
+check "the folder off the bar: exit 0" "$?" 0
+check "its widget is back with all of them" "$(q '.bar.layout.right[0] | [.id, (.text | length), .note]')" "[\"example.one\",250000,\"$CANARY\"]"
+check "canary in no argv and no log" "$(leaked)" 0
+check "no temp files left" "$(stray_tmp)" 0
+wait "$stays_pid"
+check "while the folder stays it gives up, on purpose" "$?" 75
+check "and changes nothing" "$(sha256sum <"$T/home2/.config/omarchy/shell.json")" "$stays_before"
 
 echo "passed=$pass failed=$failn"
 [[ $failn -eq 0 ]]

@@ -13,7 +13,8 @@ import "lib/FolderModel.js" as FolderModel
 //
 // Drag and drop: drop a bar icon onto the folder icon to move it in; drag a
 // tile out of the panel (onto the bar, or anywhere outside the panel) to put
-// it back on the bar; drop a tile on another tile to reorder.
+// it back on the bar; drop a tile on another tile to reorder. Pull the folder
+// icon itself off the bar, and the widgets inside take its place there.
 //
 // shell.json entry:
 //   { "id": "io.github.arikisonfire.bar-folder",
@@ -78,10 +79,14 @@ Panel {
   readonly property int columns: Math.max(1, Math.min(4, Math.round(Number(root.setting("columns", 2)) || 2)))
 
   // What resolve-widgets.sh found for each id, from the last run that ended
-  // while its ids were still the folder's (resolutionSet).
+  // well while its ids were still the folder's (resolutionSet).
   property var resolution: ({})
   property string resolutionSet: ""
   property string resolvingSet: ""
+  // Asked for again while a run was busy, whose answer may be out of date.
+  property bool resolveAgain: false
+  // Runs that failed, in a row.
+  property int resolveFailures: 0
   // The tiles in order, each under its key, with its id's record.
   readonly property var tiles: FolderModel.tiles(JSON.parse(root.tileShape), root.resolution)
   readonly property var tileKeys: root.tiles.map(function(tile) { return tile.key })
@@ -91,6 +96,9 @@ Panel {
   // plugins inside the folder. The shell creates it once for all bars.
   readonly property var folderService: root.bar && root.bar.shell
     && typeof root.bar.shell.serviceFor === "function" ? root.bar.shell.serviceFor(root.moduleName) : null
+  // The bar's configuration, for the plugins inside.
+  readonly property string barConfigJson: FolderModel.barConfigJson(
+    root.bar && root.bar.shell ? root.bar.shell.barConfig : null, root.bar ? root.bar.layoutConfig : null)
   property int selectedIndex: 0
   property bool cursorActive: false
 
@@ -131,9 +139,74 @@ Panel {
     return null
   }
 
+  // Every hosted widget with this widget id, in folder order.
+  function hostsFor(id) {
+    var found = []
+    root.tiles.forEach(function(tile) {
+      var host = tile.id === id ? root.hostByKey(tile.key) : null
+      if (host) found.push(host)
+    })
+    return found
+  }
+
+  // FolderService hears of the tiles once they are known. A folder that was
+  // just built (a monitor was plugged in, say) does not know them yet, and an
+  // empty list would stop every service of the plugins inside.
   function syncServices() {
+    if (root.resolutionSet !== root.idSet) return
     if (root.folderService && typeof root.folderService.sync === "function")
       root.folderService.sync(root.tiles)
+  }
+
+  // FolderService passes the calls of the services it runs on to a folder:
+  // `summon`, `hide` or `toggle` for the plugin's own widget, and settings to
+  // save.
+  property var attachedService: null
+
+  function attachService(service) {
+    var old = root.attachedService
+    if (service === old) return
+    root.attachedService = service
+    if (old && typeof old.detach === "function") old.detach(root)
+    if (service && typeof service.attach === "function") service.attach(root)
+  }
+
+  function callHosted(pluginId, method) {
+    var host = root.hostFor(pluginId)
+    return !!host && host.callOwn(method)
+  }
+
+  function hostedOpen(pluginId) {
+    var host = root.hostFor(pluginId)
+    return !!host && root.hostsFor(host.widgetId).some(function(copy) { return copy.opened })
+  }
+
+  function saveHosted(pluginId, values) {
+    var host = root.hostFor(pluginId)
+    if (!host) return false
+    root.persistWidgetSettings(host.widgetKey, values)
+    return true
+  }
+
+  // A call from outside, a hotkey say, reaches one folder, whichever monitor
+  // the user is on. These find the folder, or the widget in it, that it means
+  // (FolderService.folderFor).
+  function screenName() {
+    var window = button.QsWindow.window
+    return window && window.screen ? String(window.screen.name || "") : ""
+  }
+
+  function folderFor(shows) {
+    var service = root.attachedService
+    return (service && typeof service.folderFor === "function" ? service.folderFor(shows) : null) || root
+  }
+
+  function meantFolder() {
+    return root.folderFor(function(folder) { return folder.opened })
+  }
+
+  function meantHost(id) {
+    return root.folderFor(function(folder) { return folder.hostedOpen(id) }).hostFor(id)
   }
 
   // The first line of a widget's tooltip, without a leading "<title> · ".
@@ -149,15 +222,24 @@ Panel {
     return line
   }
 
+  // ---- looking the widgets up ------------------------------------------------
   // The ids go to the resolver each once and sorted, and the tiles take
   // their records by id, so a reorder needs no run. A run that ends after
   // the ids changed is dropped and the new ids are resolved
-  // (onStreamFinished).
-  function resolveWidgets() {
+  // (finishResolve). With `again` it also runs for ids it has an answer for:
+  // the answer depends on shell.json too, on the plugins that are disabled,
+  // stand in for a built-in or are run by the shell itself.
+  function resolveWidgets(again) {
+    if (resolver.running) {
+      if (again === true) root.resolveAgain = true
+      return
+    }
     var set = root.idSet
-    if (set === root.resolutionSet || resolver.running) return
+    if (set === root.resolutionSet && again !== true) return
+    resolveRetry.stop()
     if (set === "[]") {
-      root.resolution = ({})
+      root.resolveFailures = 0
+      root.takeResolution(({}))
       root.resolutionSet = set
       return
     }
@@ -166,9 +248,89 @@ Panel {
     // The folder's widget ids travel in the environment, never as
     // arguments: other local accounts can read a process's arguments in
     // /proc, not its environment.
+    resolver.result = -1
     resolver.command = [script]
     resolver.environment = { BAR_FOLDER_WIDGETS: set }
     resolver.running = true
+    resolveWatchdog.restart()
+  }
+
+  // The same answer once more changes nothing, so no tile is built anew.
+  function takeResolution(found) {
+    if (JSON.stringify(found) !== JSON.stringify(root.resolution)) root.resolution = found
+  }
+
+  function finishResolve(code, text) {
+    var set = root.resolvingSet
+    var again = root.resolveAgain
+    root.resolvingSet = ""
+    root.resolveAgain = false
+    resolveWatchdog.stop()
+    var answer = FolderModel.parseAnswer(code, text)
+    if (!answer) {
+      // It says nothing about any widget: what was known holds, and it asks
+      // again, later each time.
+      console.warn("Bar Folder: could not look up the widgets inside the folder")
+      root.takeResolution(FolderModel.keptResolution(root.idSet, root.resolution))
+      root.resolveFailures++
+      var wait = FolderModel.retryDelay(root.resolveFailures)
+      if (wait > 0) {
+        resolveRetry.interval = wait
+        resolveRetry.restart()
+      }
+      return
+    }
+    root.resolveFailures = 0
+    // A run for ids that changed while it was busy is dropped
+    // (FolderModel.finishRun), and the current ids are resolved.
+    var found = FolderModel.finishRun(set, root.idSet, answer)
+    if (found) {
+      root.takeResolution(found)
+      root.resolutionSet = set
+    }
+    if (!found || again) Qt.callLater(root.resolveWidgets, true)
+  }
+
+  // Asks anew, as if no run had failed before.
+  function refreshResolution() {
+    root.resolveFailures = 0
+    root.resolveWidgets(true)
+  }
+
+  Process {
+    id: resolver
+    // Its exit status; -1 when it was killed or could not start.
+    property int result: -1
+    stdout: StdioCollector { id: resolverOutput; waitForEnd: true }
+    onExited: function(exitCode, exitStatus) { resolver.result = exitStatus === 0 ? exitCode : -1 }
+    // Also when it could not start at all, which emits no exited(). Its output
+    // is complete by now.
+    onRunningChanged: if (!resolver.running) root.finishResolve(resolver.result, resolverOutput.text)
+  }
+
+  Timer {
+    id: resolveWatchdog
+    interval: 30000
+    onTriggered: if (resolver.running) resolver.running = false
+  }
+
+  Timer {
+    id: resolveRetry
+    onTriggered: root.resolveWidgets(true)
+  }
+
+  // The shell hands its bar config out anew with every change of shell.json,
+  // whatever changed.
+  Connections {
+    target: root.bar ? root.bar.shell : null
+    ignoreUnknownSignals: true
+    function onBarConfigChanged() { resolveRefresh.restart() }
+  }
+
+  Timer {
+    id: resolveRefresh
+    interval: 1500
+    onTriggered: root.refreshResolution()
   }
 
   // ---- settings of the widgets inside ---------------------------------------
@@ -286,45 +448,78 @@ Panel {
   }
 
   onIdSetChanged: resolveWidgets()
-  onTilesChanged: syncServices()
-  onFolderServiceChanged: syncServices()
+  onTilesChanged: Qt.callLater(root.syncServices)
+  onResolutionSetChanged: Qt.callLater(root.syncServices)
+  onFolderServiceChanged: {
+    root.attachService(root.folderService)
+    Qt.callLater(root.syncServices)
+  }
   Component.onCompleted: {
     resolveWidgets()
     slotScan.restart()
   }
+  Component.onDestruction: {
+    root.attachService(null)
+    root.watchedSlots.forEach(root.unwatchSlot)
+  }
 
   // ---- layout changes -----------------------------------------------------
 
-  function runLayout(args, environment) {
+  // Runs layout.sh. `entry` is what moves, as JSON: the dragged bar entry, the
+  // dragged tile or the folder's own entry.
+  function runLayout(args, entry) {
     // Detached with a short delay: the bar applies its own drop (and may
     // rebuild this widget) first, and the edit must survive that rebuild.
     var script = String(Qt.resolvedUrl("layout.sh")).replace(/^file:\/\//, "")
     var command = ["sh", "-c", "sleep 0.35; exec \"$0\" \"$@\"", script].concat(args)
-    // Settings travel in the environment, never as arguments: other local
+    if (entry === undefined) {
+      Quickshell.execDetached(command)
+      return
+    }
+    // Its settings travel in the environment, never as arguments: other local
     // accounts can read a process's arguments in /proc, not its environment.
+    var environment = FolderModel.entryEnvironment(entry)
     if (environment) Quickshell.execDetached({ command: command, environment: environment })
-    else Quickshell.execDetached(command)
+    else Quickshell.execDetached(["notify-send", "-a", "Bar Folder", "Bar Folder", args[0] === "put-back"
+      ? "The folder left the bar, but its icons could not be put back: their settings are too large."
+      : "Could not change the bar layout: the settings to move are too large."])
   }
-
 
   // ---- bar icon -> folder ---------------------------------------------------
   // The bar has no drag API for widgets, but every module slot exposes
-  // `dragSource`, `moduleName` and `region`, and its pointer MouseArea keeps
-  // tracking the cursor for the whole drag. Watching the slots is enough to
-  // tell when a widget is released on top of this icon.
+  // `dragSource`, `entry`, `moduleName` and `region`, and the MouseArea in it
+  // that drags the widget reports every move of the pointer, the release and
+  // a cancel. That tells when a widget is let go on top of this icon.
+  //
+  // The bar lets go of a drag (`dragSource` turns false) up to 180 ms after
+  // the release, once the widget has glided to its place, or within the
+  // release when motion is reduced. It also lets go without any release, when
+  // the drag is cancelled or the layout changes under it. So a widget counts
+  // as dropped here only when the button was released over the folder icon.
 
   property var barSlots: []
   property var barDragSlot: null
-  // Kept apart from barDragSlot: the bar rebuilds its slots when it applies
+  // Kept apart from barDragSlot: the bar may rebuild its slots when it applies
   // its own drop, which nulls the slot reference before we see the release.
   property bool barDragging: false
+  // "" when the dragged widget cannot go into the folder.
   property string barDragId: ""
   // The dragged layout entry as JSON. A widget that allows several instances
   // (e.g. one tray widget per icon) has several entries with the same id, and
   // only the dragged one may move into the folder. layout.sh gets it in its
   // environment (BAR_FOLDER_ENTRY).
   property string barDragEntry: ""
-  property bool barDropHover: false
+  // Where the pointer was last, in the coordinates of the bar's window.
+  property var barDragPoint: null
+  // Where it was on the folder icon (FolderModel.dropArea); null while it is
+  // not over it.
+  property var barDragArea: null
+  // Where the folder icon was at the last look (pollBarDrag), and whether it
+  // had not moved since the look before.
+  property var barDragIcon: null
+  property bool barDragIconRests: false
+  property bool barDragReleased: false
+  readonly property bool barDropHover: root.barDragArea !== null
 
   function isModuleSlot(item) {
     return !!item && ("dragSource" in item) && ("moduleName" in item) && ("region" in item)
@@ -351,6 +546,9 @@ Panel {
       if (!node) continue
       if (root.isModuleSlot(node)) {
         found.push(node)
+        // The widgets in the tray's drawer have slots of their own inside it.
+        var widget = node.activeItem
+        if (widget && "sectionHost" in widget && widget.sectionHost) queue.push(widget.sectionHost)
         continue
       }
       var kids = node.children
@@ -360,75 +558,45 @@ Panel {
     for (var j = 0; j < found.length; j++) root.watchSlot(found[j])
   }
 
-  // The bar clears `dragSource` right before it applies its own drop, which
-  // rebuilds the slots, so the release has to be handled synchronously here;
-  // polling alone would only ever see the slots after they are gone.
+  // Slots being watched, with the handlers connected to them.
   property var watchedSlots: []
 
   function watchSlot(slot) {
-    if (!slot || root.watchedSlots.indexOf(slot) !== -1) return
-    root.watchedSlots = root.watchedSlots.filter(function(item) { return !!item && !!item.parent }).concat([slot])
-    slot.dragSourceChanged.connect(function() {
-      try {
-        if (slot.dragSource === true) {
-          if (slot !== root.ownSlot()) root.startBarDrag(slot)
-        } else if (root.barDragging && root.barDragSlot === slot) {
-          root.barDropHover = root.barDragId !== "" && root.pointerOverIcon(slot)
-          root.finishBarDrag()
-        }
-      } catch (e) {
-      }
-    })
-  }
-
-  function startBarDrag(slot) {
-    root.barDragging = true
-    root.barDragSlot = slot
-    root.barDragId = slot.customType ? "" : String(slot.moduleName || "")
-    var entry = slot.entry
-    root.barDragEntry = entry && typeof entry === "object" ? JSON.stringify(entry) : ""
-  }
-
-  function finishBarDrag() {
-    var id = root.barDragId
-    var entry = root.barDragEntry
-    var dropped = root.barDropHover
-    root.barDragging = false
-    root.barDragSlot = null
-    root.barDragId = ""
-    root.barDragEntry = ""
-    root.barDropHover = false
-    if (!dropped || !id || id === root.moduleName) return
-    // Any bar icon may come in, also one more of a widget already inside.
-    if (entry !== "") root.runLayout(["absorb", id, "-1", "--entry-env"], { BAR_FOLDER_ENTRY: entry })
-    else root.runLayout(["absorb", id])
-  }
-
-  // Which entry with the slot's id the slot shows, counted from 0 in bar
-  // order, so a tile dropped next to one of several instances of a widget
-  // lands next to that one. -1 when it cannot be told.
-  function anchorPosition(slot) {
-    var layout = root.bar ? root.bar.layoutConfig : null
-    if (!slot || !layout) return -1
-    var id = String(slot.moduleName || "")
-    var want = JSON.stringify(slot.entry)
-    var region = String(slot.region || "")
-    var sections = ["left", "centerBegin", "center", "centerEnd", "right", "tray"]
-    var n = 0
-    for (var s = 0; s < sections.length; s++) {
-      var list = layout[sections[s]]
-      if (!list || typeof list === "string" || list.length === undefined) continue
-      for (var i = 0; i < list.length; i++) {
-        var entry = list[i]
-        var entryId = entry && typeof entry === "object" ? String(entry.id || "") : String(entry || "")
-        if (entryId !== id) continue
-        if (sections[s] === region && JSON.stringify(entry) === want) return n
-        n++
-      }
+    var alive = root.watchedSlots.filter(function(watch) { return !!watch.slot && !!watch.slot.parent })
+    if (!slot || alive.some(function(watch) { return watch.slot === slot })) return
+    var pointer = root.slotPointer(slot)
+    var watch = {
+      slot: slot,
+      pointer: pointer,
+      changed: function() { root.slotDragChanged(slot) },
+      moved: function(mouse) {
+        if (root.barDragging && root.barDragSlot === slot) root.trackBarDrag(pointer.mapToItem(null, mouse.x, mouse.y))
+      },
+      released: function() { root.barDragLetGo(slot, true) },
+      canceled: function() { root.barDragLetGo(slot, false) }
     }
-    return -1
+    slot.dragSourceChanged.connect(watch.changed)
+    if (pointer) {
+      pointer.positionChanged.connect(watch.moved)
+      pointer.released.connect(watch.released)
+      pointer.canceled.connect(watch.canceled)
+    }
+    root.watchedSlots = alive.concat([watch])
   }
 
+  function unwatchSlot(watch) {
+    try {
+      watch.slot.dragSourceChanged.disconnect(watch.changed)
+      if (!watch.pointer) return
+      watch.pointer.positionChanged.disconnect(watch.moved)
+      watch.pointer.released.disconnect(watch.released)
+      watch.pointer.canceled.disconnect(watch.canceled)
+    } catch (e) {
+      // The slot is gone already.
+    }
+  }
+
+  // The MouseArea of a slot that drags its widget.
   function slotPointer(slot) {
     var kids = slot ? slot.children : null
     if (!kids) return null
@@ -437,11 +605,145 @@ Panel {
     return null
   }
 
-  function pointerOverIcon(slot) {
+  function slotDragChanged(slot) {
+    if (slot === root.ownSlot()) {
+      if (slot.dragSource !== true && slot.removalPending === true) root.putWidgetsBack(slot)
+      return
+    }
+    if (slot.dragSource === true) {
+      root.startBarDrag(slot)
+      return
+    }
+    if (!root.barDragging || root.barDragSlot !== slot) return
+    // The bar is about to write its own drop, which may rebuild the slots, so
+    // this is the moment to act on a release.
+    if (root.barDragReleased) {
+      root.finishBarDrag()
+      return
+    }
+    // With the button still down, the bar dropped the drag by itself. Else a
+    // release or a cancel is being handled right now, and barDragLetGo hears
+    // of it next.
     var pointer = root.slotPointer(slot)
-    if (!pointer) return false
-    var p = pointer.mapToItem(button, pointer.mouseX, pointer.mouseY)
-    return p.x >= 0 && p.x <= button.width && p.y >= -button.height / 2 && p.y <= button.height * 1.5
+    if (!pointer || pointer.pressed) root.forgetBarDrag()
+  }
+
+  function startBarDrag(slot) {
+    var id = String(slot.moduleName || "")
+    var entry = slot.entry
+    root.barDragging = true
+    root.barDragReleased = false
+    root.barDragSlot = slot
+    // A custom module has no plugin the folder could load, and a folder never
+    // goes into a folder.
+    root.barDragId = id === root.moduleName || slot.customType || FolderModel.isCustomModule(entry) ? "" : id
+    root.barDragEntry = entry && typeof entry === "object" ? JSON.stringify(entry) : ""
+    root.barDragArea = null
+    root.barDragIcon = null
+    root.barDragIconRests = false
+    var pointer = root.slotPointer(slot)
+    root.barDragPoint = pointer ? pointer.mapToItem(null, pointer.mouseX, pointer.mouseY) : null
+  }
+
+  function trackBarDrag(point, look) {
+    if (!root.barDragging || root.barDragReleased) return
+    if (point) root.barDragPoint = point
+    if (root.barDragId === "" || !root.barDragPoint) return
+    var at = button.mapToItem(null, 0, 0)
+    var icon = FolderModel.iconArea(at.x, at.y, button.width, button.height, !!root.bar && root.bar.vertical === true)
+    var same = FolderModel.samePlace(icon, root.barDragIcon)
+    if (look === true) {
+      root.barDragIconRests = same
+      root.barDragIcon = icon
+    }
+    root.barDragArea = FolderModel.dropArea(root.barDragArea, icon, root.barDragPoint, same && root.barDragIconRests)
+  }
+
+  function barDragLetGo(slot, released) {
+    if (!root.barDragging || root.barDragSlot !== slot) return
+    if (!released) root.forgetBarDrag()
+    else {
+      root.barDragReleased = true
+      if (slot.dragSource !== true) root.finishBarDrag()
+    }
+  }
+
+  function forgetBarDrag() {
+    root.barDragging = false
+    root.barDragReleased = false
+    root.barDragSlot = null
+    root.barDragId = ""
+    root.barDragEntry = ""
+    root.barDragPoint = null
+    root.barDragArea = null
+    root.barDragIcon = null
+    root.barDragIconRests = false
+  }
+
+  function finishBarDrag() {
+    var id = root.barDragId
+    var entry = root.barDragEntry
+    var dropped = root.barDropHover
+    root.forgetBarDrag()
+    if (!dropped || id === "") return
+    // Any bar icon may come in, also one more of a widget already inside.
+    if (entry !== "") root.runLayout(["absorb", id, "-1", "--entry-env"], entry)
+    else root.runLayout(["absorb", id])
+  }
+
+  // ---- the folder icon off the bar --------------------------------------------
+  // Pulling the folder icon off the bar removes the folder's entry, and with
+  // it every widget inside. The bar does that when its animation has played,
+  // and this widget is gone then, so layout.sh waits for it and puts the
+  // widgets where the folder was.
+  function putWidgetsBack(slot) {
+    var hasWidgets = root.folderItems.some(function(item) { return item.id !== "" && item.id.indexOf("builtin.") !== 0 })
+    if (!hasWidgets) return
+    var region = String(slot.region || "")
+    var nth = root.slotPlace(slot, function(other) { return String(other.moduleName || "") === root.moduleName })
+    var place = FolderModel.entryPlace(root.bar ? root.bar.layoutConfig : null, region, root.moduleName, nth)
+    if (place.index < 0) return
+    var entry = FolderModel.entryWithTiles(root.moduleName, root.folderItems, root.widgetSettings, root.saves)
+    root.runLayout(["put-back", region, String(place.index), String(place.count)], JSON.stringify(entry))
+  }
+
+  // ---- places on the bar --------------------------------------------------------
+
+  // The slot's place (from 0) along the bar among those of its section that
+  // `alike` accepts. Slots at the same spot, as ones that show nothing are,
+  // count in the order they were found in.
+  function slotPlace(slot, alike) {
+    var vertical = !!root.bar && root.bar.vertical === true
+    function start(item) {
+      var at = item.mapToItem(null, 0, 0)
+      return vertical ? at.y : at.x
+    }
+    var own = root.barSlots.indexOf(slot)
+    var place = 0
+    for (var i = 0; i < root.barSlots.length; i++) {
+      var other = root.barSlots[i]
+      try {
+        if (!other || other === slot || !other.parent || String(other.region) !== String(slot.region) || !alike(other)) continue
+        var distance = start(other) - start(slot)
+        if (distance < 0 || (distance === 0 && i < own)) place++
+      } catch (e) {
+      }
+    }
+    return place
+  }
+
+  // Which entry with the slot's id the slot shows, counted from 0 in bar
+  // order, so a tile dropped next to one of several instances of a widget
+  // lands next to that one. -1 when it cannot be told.
+  function anchorPosition(slot) {
+    var layout = root.bar ? root.bar.layoutConfig : null
+    if (!slot || !layout) return -1
+    var entry = slot.entry && typeof slot.entry === "object" ? slot.entry : String(slot.moduleName || "")
+    var want = FolderModel.barEntryJson(entry)
+    var place = root.slotPlace(slot, function(other) {
+      return FolderModel.barEntryJson(other.entry && typeof other.entry === "object" ? other.entry : String(other.moduleName || "")) === want
+    })
+    return FolderModel.entryPosition(layout, String(slot.region || ""), entry, place)
   }
 
   property int idleTicks: 0
@@ -462,7 +764,8 @@ Panel {
 
     if (active) {
       if (!root.barDragging || root.barDragSlot !== active) root.startBarDrag(active)
-      root.barDropHover = root.barDragId !== "" && root.pointerOverIcon(active)
+      // The icon may have moved under a pointer that stands still.
+      root.trackBarDrag(null, true)
       return
     }
 
@@ -477,13 +780,14 @@ Panel {
       }
       return
     }
-    // Fallback when the release signal was missed.
-    root.finishBarDrag()
+    // The bar let go of the drag, and no signal said so: the slot went away.
+    if (root.barDragReleased) root.finishBarDrag()
+    else root.forgetBarDrag()
   }
 
   // A drag starts through the slots' dragSourceChanged signal (watchSlot), so
   // while idle this timer only keeps the slot list fresh and can tick slowly;
-  // during a drag it follows the pointer for the drop highlight.
+  // during a drag it keeps the drop highlight up to date.
   Timer {
     id: dragWatch
     interval: root.barDragging ? 30 : 600
@@ -502,7 +806,10 @@ Panel {
   Connections {
     target: root.bar
     ignoreUnknownSignals: true
-    function onLayoutConfigChanged() { slotScan.restart() }
+    function onLayoutConfigChanged() {
+      Qt.callLater(root.collectBarSlots)
+      slotScan.restart()
+    }
   }
 
   // ---- tile -> bar -----------------------------------------------------------
@@ -516,6 +823,13 @@ Panel {
   property point tileDragPoint: Qt.point(0, 0)
   // null | { kind: "tile", key } | { kind: "bar", anchor, after, x, y, length } | { kind: "outside" }
   property var tileDropTarget: null
+
+  // The slots on the bar itself. Those in the tray's drawer are clipped away
+  // while it is shut, and covered by the tray's own slot while it is open. A
+  // slot the bar disabled has no room beside a display notch and is not drawn.
+  function stripSlots() {
+    return root.barSlots.filter(function(slot) { return !!slot && slot.enabled !== false && String(slot.region) !== "tray" })
+  }
 
   function barGeometry() {
     var window = button.QsWindow.window
@@ -534,7 +848,7 @@ Panel {
     // do: the strip runs from the screen edge to their far side.
     var lo = Infinity
     var hi = -Infinity
-    var items = root.barSlots.concat([button])
+    var items = root.stripSlots().concat([button])
     for (var i = 0; i < items.length; i++) {
       var item = items[i]
       try {
@@ -574,8 +888,9 @@ Panel {
     var axis = geo.vertical ? scene.y - geo.y : scene.x - geo.x
     var best = null
     var bestDistance = Infinity
-    for (var i = 0; i < root.barSlots.length; i++) {
-      var slot = root.barSlots[i]
+    var slots = root.stripSlots()
+    for (var i = 0; i < slots.length; i++) {
+      var slot = slots[i]
       try {
         if (!slot || !slot.moduleName || !slot.visible || slot.width <= 0 || slot.height <= 0) continue
         if (root.bar && typeof root.bar.targetBelongsToWindow === "function"
@@ -649,11 +964,11 @@ Panel {
     // A tile whose widget saved settings that shell.json does not show yet
     // goes as it will be once they have landed.
     var from = ["--from", String(item.index), "--entry-env"]
-    var environment = { BAR_FOLDER_ENTRY: JSON.stringify(FolderModel.movedTile(root.saves, item)) }
+    var entry = JSON.stringify(FolderModel.movedTile(root.saves, item))
 
     if (target.kind === "tile") {
       var onto = FolderModel.itemFor(root.folderItems, target.key)
-      if (onto && onto.key !== key) root.runLayout(["reorder", item.id, String(onto.index)].concat(from), environment)
+      if (onto && onto.key !== key) root.runLayout(["reorder", item.id, String(onto.index)].concat(from), entry)
       return
     }
     root.pendingOut = root.pendingOut.concat([key])
@@ -661,9 +976,9 @@ Panel {
     if (target.kind === "bar") {
       var args = ["release", item.id, target.anchor, target.after ? "after" : "before"]
       if (target.nth >= 0) args.push(String(target.nth))
-      root.runLayout(args.concat(from), environment)
+      root.runLayout(args.concat(from), entry)
     } else {
-      root.runLayout(["release", item.id].concat(from), environment)
+      root.runLayout(["release", item.id].concat(from), entry)
     }
     if (root.tiles.length <= 1) root.close()
   }
@@ -683,38 +998,13 @@ Panel {
 
   onOpenedChanged: {
     if (!opened) return
+    if (root.resolveFailures > 0) root.refreshResolution()
     for (var i = 0; i < hosts.count; i++) {
       var host = hosts.itemAt(i)
       if (host) host.refresh()
     }
     root.cursorActive = false
     root.selectedIndex = Math.max(0, Math.min(root.selectedIndex, root.tiles.length - 1))
-  }
-
-  Process {
-    id: resolver
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        var set = root.resolvingSet
-        root.resolvingSet = ""
-        var answer = null
-        try {
-          answer = JSON.parse(String(text || ""))
-        } catch (e) {
-          console.warn("Bar Folder: could not resolve widgets:", e)
-        }
-        // A run for ids that changed while it was busy is dropped
-        // (FolderModel.finishRun), and the current ids are resolved.
-        var found = FolderModel.finishRun(set, root.idSet, answer)
-        if (!found) {
-          Qt.callLater(root.resolveWidgets)
-          return
-        }
-        root.resolution = found
-        root.resolutionSet = set
-      }
-    }
   }
 
   // A tile's icon; the drag ghost uses it too. In this order: the glyph the
@@ -733,6 +1023,10 @@ Panel {
     // From bar size to this icon's size: the ratio a glyph grows by.
     readonly property real barScale: glyphSize / Style.bar.iconFont
     readonly property string hostGlyph: !failed && host && host.glyph ? String(host.glyph) : ""
+    // The font the widget draws its glyph with; some have an icon font of
+    // their own.
+    readonly property string glyphFamily: hostGlyph !== "" && host.glyphFamily ? String(host.glyphFamily)
+      : (root.bar ? root.bar.fontFamily : Style.font.family)
     readonly property bool drawn: !failed && hostGlyph === "" && !!host && !!host.iconComponent
     readonly property bool pictured: !failed && hostGlyph === "" && !drawn && override === ""
       && !!host && host.snapshotUrl !== ""
@@ -746,12 +1040,34 @@ Panel {
 
     Text {
       anchors.centerIn: parent
-      visible: tileIcon.glyph !== ""
+      visible: tileIcon.glyph !== "" && !words.visible
       text: tileIcon.glyph
       textFormat: Text.PlainText
       color: tileIcon.glyphColor
-      font.family: root.bar ? root.bar.fontFamily : Style.font.family
+      font.family: tileIcon.glyphFamily
       font.pixelSize: tileIcon.glyphSize
+    }
+
+    // A button that says something (a clock, a temperature) rather than
+    // showing one glyph: its text on up to two lines, as large as fits.
+    Text {
+      id: words
+      anchors.centerIn: parent
+      visible: tileIcon.glyph.length > 2
+      width: tileIcon.width * 0.92
+      height: tileIcon.height * 0.92
+      horizontalAlignment: Text.AlignHCenter
+      verticalAlignment: Text.AlignVCenter
+      text: visible ? tileIcon.glyph : ""
+      textFormat: Text.PlainText
+      color: tileIcon.glyphColor
+      font.family: tileIcon.glyphFamily
+      font.pixelSize: tileIcon.glyphSize
+      fontSizeMode: Text.Fit
+      minimumPixelSize: 7
+      wrapMode: Text.WordWrap
+      maximumLineCount: 2
+      elide: Text.ElideRight
     }
 
     // The widget's own bar icon, on the bar's icon canvas and scaled like a glyph.
@@ -764,12 +1080,17 @@ Panel {
       sourceComponent: tileIcon.drawn ? tileIcon.host.iconComponent : null
     }
 
-    // A picture of the bar button at its bar size, scaled like a glyph.
+    // A picture of the bar button at its bar size, scaled like a glyph. One of
+    // a long button (a clock, say) is scaled until it fits.
     Image {
+      readonly property size taken: tileIcon.pictured ? tileIcon.host.snapshotSize : Qt.size(0, 0)
+      readonly property bool elongated: Math.max(taken.width, taken.height) > 1.6 * Math.min(taken.width, taken.height)
+      readonly property real fit: elongated
+        ? Math.min(tileIcon.barScale, tileIcon.width / taken.width, tileIcon.height / taken.height) : tileIcon.barScale
       anchors.centerIn: parent
       visible: tileIcon.pictured
-      width: tileIcon.pictured ? tileIcon.host.snapshotSize.width * tileIcon.barScale : 0
-      height: tileIcon.pictured ? tileIcon.host.snapshotSize.height * tileIcon.barScale : 0
+      width: taken.width * fit
+      height: taken.height * fit
       source: tileIcon.pictured ? tileIcon.host.snapshotUrl : ""
       fillMode: Image.PreserveAspectFit
       cache: false
@@ -780,27 +1101,31 @@ Panel {
 
   IpcHandler {
     target: root.ipcTarget
+    // There is a bar, and so a folder, on every monitor, but only one can
+    // answer: the first, and the next one once that is gone. It passes the
+    // call on to the folder the user means.
+    enabled: !!root.bar && (!root.attachedService || root.attachedService.folders[0] === root)
 
-    function open(): void { root.open() }
-    function close(): void { root.close() }
-    function show(): void { root.open() }
-    function hide(): void { root.close() }
-    function toggle(): void { root.toggle() }
+    function open(): void { root.meantFolder().open() }
+    function close(): void { root.meantFolder().close() }
+    function show(): void { root.meantFolder().open() }
+    function hide(): void { root.meantFolder().close() }
+    function toggle(): void { root.meantFolder().toggle() }
     // Toggle a hosted widget's own panel, e.g. from a hotkey.
     function toggleWidget(id: string): string {
-      var host = root.hostFor(id)
+      var host = root.meantHost(id)
       if (!host) return "unknown"
       host.toggle()
       return id
     }
     function openWidget(id: string): string {
-      var host = root.hostFor(id)
+      var host = root.meantHost(id)
       if (!host) return "unknown"
       host.open()
       return id
     }
     function closeWidget(id: string): string {
-      var host = root.hostFor(id)
+      var host = root.meantHost(id)
       if (!host) return "unknown"
       host.close()
       return id
@@ -854,16 +1179,22 @@ Panel {
 
       delegate: HostedWidget {
         id: hosted
-        // [key, id, plugin, entry point, built-in] (FolderModel.hostSpecs)
+        // What it is built from, as JSON (FolderModel.hostSpecs).
         required property string modelData
         readonly property var spec: JSON.parse(modelData)
         anchors.fill: parent
-        widgetKey: String(spec[0])
-        widgetId: String(spec[1])
-        pluginId: String(spec[2] || spec[1])
+        widgetKey: spec.key
+        widgetId: spec.id
+        pluginId: spec.pluginId
         folderService: root.folderService
-        source: String(spec[3] || "")
-        builtin: spec[4] === true
+        source: spec.url
+        builtin: spec.builtin
+        firstParty: spec.firstParty
+        clonedFrom: spec.clonedFrom
+        ownPanel: spec.loader
+        barOnly: spec.barOnly
+        folderId: root.moduleName
+        barConfigJson: root.barConfigJson
         realBar: root.bar
         showing: root.opened
         widgetSettings: root.settingsFor(hosted.widgetKey)
@@ -957,7 +1288,7 @@ Panel {
         }
 
         Text {
-          visible: root.configured && root.tiles.length === 0
+          visible: root.configured && root.folderItems.length === 0
           width: parent.width
           wrapMode: Text.WordWrap
           text: "The folder is empty. Drag an icon from the bar onto the folder icon to add it."
@@ -1012,6 +1343,10 @@ Panel {
               border.color: Commons.Color.accent
 
               Behavior on color { ColorAnimation { duration: 120 } }
+
+              // The tiles are built anew when the folder changes, also under a
+              // drag, which then ends here.
+              Component.onDestruction: if (mouse.dragging) root.cancelTileDrag()
 
               // Where the dragged tile will land.
               Rectangle {
