@@ -32,7 +32,7 @@ ShellRoot {
     property var entry: ({ id: moduleName, columns: 4, extra: [true, "keep"],
       labels: { "example.one": "CANARY-7f3a9c" }, icons: { "example.one": "!" },
       widgets: test.scenario === "builtin" ? ["builtin.notifications"] : ["example.one", { id: "example.one", n: 9 }],
-      widgetSettings: { "example.one": { note: "x".repeat(2000000) } } })
+      widgetSettings: { "example.one": { note: test.scenario === "saving" ? "old" : "x".repeat(2000000) } } })
     MouseArea {
       id: pointer
       property bool dragging: false
@@ -78,6 +78,28 @@ ShellRoot {
       check("a used reservation cancels the drag", !slot.dragSource)
       check("a used reservation is never overwritten", readBack(name) === "already in use")
       check("a later drag can get a fresh reservation", folder.recoveryName !== name)
+      return
+    }
+    if (scenario === "saving") {
+      // Two widgets save, and the folder is dragged before that is done.
+      const kept = () => {
+        release()
+        const text = readBack(folder.recoveryName)
+        slot.dragSource = false
+        return text
+      }
+      const [plain, instance] = folder.folderItems.map(item => item.key)
+      folder.persistWidgetSettings(plain, { note: "saved" })
+      folder.persistWidgetSettings(instance, { n: 10 })
+      const copy = JSON.parse(kept())
+      check("settings still being saved are in the copy",
+        copy.widgetSettings["example.one"].note === "saved" && copy.widgets[1].n === 10)
+      const elsewhere = JSON.parse(JSON.stringify(slot.entry))
+      elsewhere.widgetSettings["example.one"].note = "elsewhere"
+      elsewhere.widgets[1].n = 11
+      slot.entry = elsewhere
+      check("both saves still wait", !!folder.saves.entries[plain] && !!folder.saves.entries[instance])
+      check("settings changed elsewhere meanwhile stay", kept() === JSON.stringify(elsewhere))
       return
     }
     release()

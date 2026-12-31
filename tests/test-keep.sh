@@ -24,7 +24,7 @@ done
 printf '#!/bin/bash\necho "[]"\n' >"$config/resolve-widgets.sh"
 chmod +x "$config/bin/"* "$config/resolve-widgets.sh"
 layout=$HOME/.config/omarchy/shell.json
-for scenario in normal builtin blocked occupied; do
+for scenario in normal builtin saving blocked occupied; do
   export XDG_STATE_HOME="$HOME/state $scenario" SCENARIO=$scenario
   dir=$XDG_STATE_HOME/omarchy/bar-folder
   if [[ $scenario == blocked ]]; then mkdir -p "$dir"; chmod 755 "$dir"; fi

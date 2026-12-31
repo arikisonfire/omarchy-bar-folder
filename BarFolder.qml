@@ -346,14 +346,15 @@ Panel {
   property var saves: FolderModel.saveQueue()
 
   function persistWidgetSettings(key, values) {
-    if (!FolderModel.itemFor(root.folderItems, key)) return
-    root.saves = FolderModel.queueSave(root.saves, key, values)
+    var stored = FolderModel.settingsFor(root.folderItems, root.widgetSettings, key)
+    if (stored === null) return
+    root.saves = FolderModel.queueSave(root.saves, key, values, stored)
     root.runSaves()
   }
 
   function runSaves() {
     if (root.saves.job) return
-    var step = FolderModel.nextSave(root.saves, root.folderItems, root.widgetSettings)
+    var step = FolderModel.nextSave(root.saves, root.folderItems)
     root.saves = step.queue
     var job = step.job
     if (!job) return
