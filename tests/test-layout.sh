@@ -19,7 +19,7 @@ REAL_JQ=$(command -v jq || true)
 [[ -n $REAL_JQ ]] || { echo "jq not found" >&2; exit 2; }
 CANARY="CANARY-7f3a9c"
 
-T=$(mktemp -d "${TMPDIR:-/tmp}/bar-folder-test.XXXXXX")
+T=$(mktemp -d "${TMPDIR:-/tmp}/bar-folder-test.XXXXXX") || exit 1
 trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/bin"
 cp "$HELPER" "$T/bin/omarchy-shell-config"
@@ -767,8 +767,55 @@ reset_logs
 PATH="$T/no-mv:$PATH" BAR_FOLDER_ENTRY=$HOST run put-back right 0 2
 check "its icons cannot be put back: it fails" "$(refused $?)" yes
 check "the notification does not call that nothing" "$(tr '\0' '\n' <"$T/notify-send.log" | grep -c "its icons could not be put back" || true)/$(tr '\0' '\n' <"$T/notify-send.log" | grep -c "Nothing was changed" || true)" 1/0
-check "the journal names them" "$(journal 'was inside: example.one, example.two, builtin.notifications')" 1
+check "the journal does not list the folder's contents" "$(journal 'was inside:')" 0
 check "canary in no argv and no log" "$(leaked)" 0
+
+echo "== a private recovery file, also for folders too large for the environment"
+export XDG_STATE_HOME="$T/state with spaces"
+state=$XDG_STATE_HOME/omarchy/bar-folder
+umask 0022
+ticket=$("$LAYOUT" reserve)
+check "a fresh file for a drag" "$(if [[ $ticket =~ ^entry-[a-zA-Z0-9]{12}\.json$ ]]; then echo yes; fi)" yes
+if [[ -n $ticket && -f $state/$ticket ]]; then
+  check "private from the start" "$(stat -c %a "$state")/$(stat -c %a "$state/$ticket")" 700/600
+  other=$("$LAYOUT" reserve)
+  check "another folder gets its own copy" "$(if [[ $other != "$ticket" && -f $state/$other ]]; then echo yes; fi)" yes
+  run discard "$other"
+  check "an unused reservation is released" "$(if [[ ! -e $state/$other ]]; then echo yes; fi)" yes
+  printf '%s' "$HOST" | "$REAL_JQ" -c --arg token "$CANARY" '.labels = {"example.one": $token} | .columns = 4 | .widgets[1].text = ("x" * 2000000)' >"$state/$ticket"
+  backup=$(sha256sum <"$state/$ticket")
+  printf '{"bar":{"layout":{"right":[{"id":"omarchy.clock"}]}}}\n' | write_config
+  before=$(hash_cfg)
+  PATH="$T/no-mv:$PATH" run put-back right 0 1 "$ticket"
+  check "a failed restore is reported" "$(refused $?) / $(notified)" 'yes / yes'
+  check "a failed restore leaves the copy intact" "$(sha256sum <"$state/$ticket")" "$backup"
+  check "a failed restore does not change the layout" "$(hash_cfg)" "$before"
+  check "a failed restore names no tiles in the journal" "$(journal 'example.one')" 0
+  check "no label or setting leaked on failure" "$(leaked)" 0
+  run discard "$ticket"
+  check "cleanup never removes a nonempty copy" "$(sha256sum <"$state/$ticket")" "$backup"
+  ln -s "$ticket" "$state/entry-123456789012.json"
+  run put-back right 0 1 entry-123456789012.json
+  check "a symlink is refused" "$(refused $?)" yes
+  run put-back right 0 1 "../bar-folder/$ticket"
+  check "paths are refused" "$(refused $?)" yes
+  chmod 644 "$state/$ticket"
+  run put-back right 0 1 "$ticket"
+  check "a public copy is refused" "$(refused $?)" yes
+  chmod 600 "$state/$ticket"
+  check "the layout is still untouched" "$(hash_cfg)" "$before"
+  run put-back right 0 1 "$ticket"
+  check "recovering without any entry in the environment" "$?" 0
+  check "large settings and duplicate-safe order" "$(q '[.bar.layout.right[] | [.id, (.text | length)]]')" '[["example.one",0],["example.two",2000000],["omarchy.clock",0]]'
+  check "folder-only fields are still recoverable" "$(sha256sum <"$state/$ticket")" "$backup"
+  check "no label or setting leaked" "$(leaked)" 0
+fi
+bad_state=$T/wrong-state
+mkdir -p "$bad_state/omarchy/bar-folder"
+XDG_STATE_HOME=$bad_state run reserve
+check "an existing nonprivate folder is refused" "$(refused $?)" yes
+XDG_STATE_HOME=relative run reserve
+check "a relative state path is refused" "$(refused $?)" yes
 
 echo "== an entry longer than one variable may be comes in pieces"
 LONG=$(head -c 250000 /dev/zero | tr '\0' x)

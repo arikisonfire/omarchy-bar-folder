@@ -155,11 +155,19 @@ Put every icon back on the bar first, otherwise they disappear together with the
 omarchy plugin remove io.github.arikisonfire.bar-folder
 ```
 
-Dragging the folder icon off the bar puts them back too. If you already removed the plugin, add the icons back with `omarchy bar put <id>`.
+Dragging the folder icon off the bar puts them back too. If you already removed the plugin, add the icons back with `omarchy bar put <id>`. Uninstalling does not delete [recovery copies](#recovery).
+
+## Recovery
+
+Before the bar removes the folder, Bar Folder saves its whole entry, including tile order, settings, labels and icons. If it cannot write and read back a private copy, it cancels the drag. Moving the folder along the bar normally leaves only an empty file. After a removal the copy stays, even if all the widgets came back: the bar has no place for folder-only settings or the built-in Notifications tile.
+
+The copies are `entry-*.json` in `~/.local/state/omarchy/bar-folder/` (or `$XDG_STATE_HOME/omarchy/bar-folder/`). The directory must belong to you and have mode `0700`. Ignore empty files: they are reserved for a drag. Treat nonempty files as private. They are not encrypted, and they stay until you delete them.
+
+If the icons did not come back, wait for the removal to finish and check your bar first. Back up `~/.config/omarchy/shell.json` privately before editing it. In a local editor, insert the matching nonempty JSON object as **one entry** in the desired `bar.layout` section, not as the whole file. Do not add a second folder or duplicate widgets already restored to the bar. Save, run `omarchy restart shell` and check the folder. Delete old copies you no longer need.
 
 ## Troubleshooting
 
-If a drag does nothing, Bar Folder shows a notification saying why, and nothing on your bar changes. The details are in your user journal:
+If a layout change fails, check the notification and your user journal. If the folder itself has left the bar, see [Recovery](#recovery) first.
 
 ```sh
 journalctl --user -t bar-folder
@@ -186,9 +194,11 @@ A widget may also set `tileTitle` (a string) to name its tile, for example after
 tests/test-layout.sh             # layout changes and saved settings, against copies of shell.json
 tests/test-resolve-widgets.sh    # which widgets may load
 node tests/test-folder-model.js  # every widget keeps to its own settings
+tests/test-scope.sh              # hosted services, panels and widgets (Quickshell)
+tests/test-keep.sh               # recovery at pointer release (Quickshell on Wayland)
 ```
 
-The two shell tests run in a temporary directory and never touch your configuration or the running shell. They also record the arguments of the commands the scripts start and check that no widget setting shows up there.
+Run the tests from a separate checkout, not the live plugins directory. The first two tests run in a temporary directory and record command arguments to check that no widget setting shows up there. The Quickshell tests start a separate instance with disposable data.
 
 - The layout test saves settings while tiles move or go back to the bar, at the same time as a drag too, and checks that every save lands in its own tile or not at all, and that no tile ever ends up twice. It also checks that a change that could not be written counts as failed, and what the notifications and the journal say.
 - The widget loading test checks which plugins load, for plugin folders and the folder's widget list too, which of their parts the folder runs, which widgets stay on the bar, and that a lookup that failed gives no answer.
@@ -210,7 +220,7 @@ The two shell tests run in a temporary directory and never touch your configurat
 - Each tile keeps its own entry in the folder's `widgets` list, the way the bar keeps its own widgets: under a key that stays while tiles move and settings change, never by position. A widget inside the folder reads and saves only that entry, even while the list changes underneath it, and once its tile has left the folder, its saves are dropped. When you drag a tile, the helper script gets that entry along and moves it only if it is still in place, so it never moves another one.
 - Widgets are resolved the same way the shell resolves plugins: manifests are validated, entry points must stay inside their plugin directory, third-party plugins cannot take over `omarchy.*` or other first-party ids, and a clone (as `omarchy plugin clone` makes it) only replaces a built-in, and only while that clone is enabled. A plugin that names another plugin as its source never takes over that plugin's tile or its settings. Tile titles are rendered as plain text.
 - The folder looks its widgets up again when `shell.json` changes. While it cannot tell which plugins may load, because `shell.json` is broken at that moment say, it keeps what it knew, loads nothing new and asks again.
-- When you drag the folder icon off the bar, the helper script waits until the bar has dropped it and then puts the widgets inside where it was, with their settings.
+- When you drag the folder icon off the bar, the helper script waits until the bar has dropped it and then puts the widgets inside where it was, with their settings. These are two separate changes. The second uses the [recovery copy](#recovery), not a size-limited environment variable.
 - No setting of a widget goes on a command line, which other local accounts could read in the process list. The ids of widgets and their places on the bar and in the folder do. The settings of a widget you drag in, out or around reach the helper script in its environment, and the settings a widget inside the folder saves reach it on its standard input. The folder's widget list reaches `resolve-widgets.sh` in its environment, and `shell.json` and the plugin manifests reach `jq` on its standard input. When a widget in the folder opens another plugin's panel, such as the network widget opening the Wi-Fi share card, the call goes to the shell's IPC inside the shell, the way `omarchy-shell` delivers it, so its details never appear in a process list.
 
 ## License

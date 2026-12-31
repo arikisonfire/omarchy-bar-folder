@@ -61,8 +61,9 @@ ShellRoot {
     host.lastList = [tile(own, "omarchy.audio", true), tile(other, "", false)]
     host.applySync()
     widget = create("HostedWidget", {
-      widgetId: own, widgetKey: own, source: probeUrl, folderService: host,
-      folderId: "io.github.arikisonfire.bar-folder", barConfigJson: host.barConfigJson
+      modelData: JSON.stringify({ key: own, id: own, pluginId: own, url: probeUrl }), folderService: host,
+      realBar: { layoutConfig: barConfig.layout, shell: { bar: host.shell.bar } },
+      barConfigJson: host.barConfigJson
     })
   }
 
@@ -77,6 +78,7 @@ ShellRoot {
     check("own service and alias", api.serviceFor(own) === service && api.serviceFor("omarchy.audio") === service)
     check("other service denied", !api.serviceFor(other) && !api.firstPartyServiceFor(other))
     check("own settings only", secrets(api.barConfig) === "one")
+    check("the folder itself gives no settings away", !api.barConfig.layout.right[0].widgetSettings)
     check("the bar's state", api.bar.barSize === 30 && api.bar.barSizeFor("x") === 31 && api.bar.position === "top")
 
     // Whatever a part writes to what it was given, it stays who it is.
@@ -114,10 +116,25 @@ ShellRoot {
       for (const field of ["pluginId", "moduleName", "identity"]) trySet(object, field, other)
     check("a widget reaches its own service only", bar.shell.serviceFor(own) === service && !bar.shell.serviceFor(other))
     check("a widget sees its own settings only", secrets(bar.shell.barConfig) === "one")
+    check("neither bar view exposes the other tiles", !bar.layoutConfig.right[0].widgetSettings && !bar.shell.barConfig.layout.right[0].widgetSettings)
+    check("no shared bar object in the widget API", !bar.shell.bar.real)
     let saved = ""
     widget.settingsPersisted.connect(function(id) { saved += id })
     check("a widget saves its own settings only",
       !bar.shell.updateEntryInline(other, {}) && saved === "" && bar.shell.updateEntryInline(own, {}) && saved === own)
+    const owner = widget.widget.parent.parent
+    check("the probe reached its own tile", owner === widget)
+    const replacement = JSON.stringify({ key: other, id: other, pluginId: other, url: probeUrl, firstParty: true })
+    trySet(owner, "modelData", replacement)
+    for (const field of ["widgetId", "pluginId", "widgetKey", "clonedFrom"]) trySet(owner, field, other)
+    trySet(owner, "firstParty", true)
+    trySet(owner.identity, "pluginId", other)
+    trySet(owner, "folderId", other)
+    check("the widget's view stays filtered", !bar.layoutConfig.right[0].widgetSettings && secrets(bar.shell.barConfig) === "one")
+    check("the original widget keeps its identity and key", owner.widgetKey === own && !owner.firstParty && !bar.shell.owns(other))
+    check("the widget's service stays bound", !bar.shell.serviceFor(other) && bar.shell.serviceFor(own) === service)
+    saved = ""
+    check("the widget's saves stay bound", !bar.shell.updateEntryInline(other, {}) && bar.shell.updateEntryInline(own, {}) && saved === own)
 
     // Out of the folder: what still runs until it is deleted has no say.
     written = ""

@@ -349,10 +349,15 @@ console.log("== the folder's entry for put-back")
   const widgets = ["example.a", { id: "example.b", n: 1 }, "example.c"]
   const settings = { "example.a": { x: 1 }, "example.gone": { y: 1 } }
   const items = M.folderItems(widgets, {})
-  check("its tiles and their settings, nothing else", M.entryWithTiles("f", items, settings, M.saveQueue()), { id: "f", widgets: widgets, widgetSettings: { "example.a": { x: 1 } } })
+  const entry = { id: "f", widgets, widgetSettings: settings, labels: { "example.a": SECRET }, icons: {}, columns: 3, extra: [1, false] }
+  check("the entire entry, including unknown fields", M.entryWithTiles(entry, items, M.saveQueue()), entry)
   let q = M.queueSave(M.saveQueue(), items[0].key, { x: 2 })
   q = M.queueSave(q, items[1].key, { n: 2 })
-  check("with what the widgets saved last", M.entryWithTiles("f", items, settings, q), { id: "f", widgets: ["example.a", { id: "example.b", n: 2 }, "example.c"], widgetSettings: { "example.a": { x: 2 } } })
+  check("only the pending saves change", M.entryWithTiles(entry, items, q), { ...entry, widgets: ["example.a", { id: "example.b", n: 2 }, "example.c"], widgetSettings: { "example.a": { x: 2 }, "example.gone": { y: 1 } } })
+  check("the original stays untouched", [entry.widgets[1].n, settings["example.a"].x], [1, 1])
+  const changed = { id: "f", widgets: ["example.other", { id: "example.b", n: 9 }] }
+  check("a stale queue never changes a different tile", M.entryWithTiles(changed, items, q), changed)
+  check("a folder with no widgets key stays as it is", M.entryWithTiles({ id: "f" }, [], q), { id: "f" })
 }
 
 console.log("== what a plugin inside has besides its widget")
@@ -387,12 +392,17 @@ console.log("== the bar's configuration as a plugin inside sees it")
   check("its own widgets come right after the folder, with their settings", seen.layout.right.map((entry) => entry.id === "a" ? entry : entry.id),
     ["r", "f", { id: "a", n: 1 }, { id: "a", n: 2 }, "s", "f"])
   check("the rest stays, and the real one is not touched", [seen.position, seen.layout.left, JSON.stringify(config) === before], ["top", ["l"], true])
+  check("no copy of any folder exposes its other tiles", seen.layout.right.filter(entry => entry.id === "f"), [{ id: "f" }, { id: "f" }])
+  const many = M.barConfigFor(JSON.stringify({ layout: { left: [folder], tray: [folder] } }), "f", "a", "a")
+  check("later sections do not expose folders either", many.layout.tray, [{ id: "f" }])
+  const future = M.barConfigFor(JSON.stringify({ layout: { extra: [folder, "l"], right: [folder] } }), "f", "a", "a")
+  check("unknown sections cannot expose tiles or outrank the visible folder", [future.layout.extra, future.layout.right.length], [[{ id: "f" }, "l"], 3])
   check("a clone finds its settings under its own id", M.barConfigFor(text, "f", "omarchy.x", "me.x").layout.right[2], { id: "me.x", m: 1 })
   check("nothing of other widgets is added", M.barConfigFor(text, "f", "q", "q").layout.right.length, 4)
   check("odd configurations", ["", M.barConfigJson(null, null), M.barConfigJson({ layout: "x" }, null), M.barConfigJson({ layout: { right: ["f"] } }, "x")].map((odd) => M.barConfigFor(odd, "f", "a", "a")),
     [{}, {}, { layout: "x" }, { layout: { right: ["f"] } }])
   check("the layout is the one the bar shows, not the shell's copy of an earlier one", M.barConfigFor(M.barConfigJson({ position: "top", layout: { right: ["f", "a"] } }, { right: [{ id: "f", widgets: ["a"] }] }), "f", "a", "a"),
-    { position: "top", layout: { right: [{ id: "f", widgets: ["a"] }, { id: "a" }] } })
+    { position: "top", layout: { right: [{ id: "f" }, { id: "a" }] } })
   check("a new copy of the same is no change", M.barConfigJson(config, config.layout) === M.barConfigJson(JSON.parse(before), JSON.parse(before).layout), true)
   check("what is on the bar itself", ["l", "a", "f", "constructor", ""].map((id) => M.onBar(config.layout, id)), [true, false, true, false, false])
   check("and in an odd layout nothing is", [M.onBar(null, "a"), M.onBar({ right: "a" }, "a"), M.onBar("a", "a")], [false, false, false])
@@ -426,6 +436,7 @@ console.log("== what a widget inside may ask the shell for")
   check("a built-in may", M.mayCall({ firstParty: true }, "toggle", "omarchy.menu"), true)
   check("a clone opens what its original opens, no more", [M.mayCall(clone, "summon", "omarchy.osd"), M.mayCall(clone, "hide", "omarchy.osd"), M.mayCall(clone, "summon", "omarchy.menu")], [true, false, false])
   check("an odd source gives no right", M.mayCall({ clonedFrom: "constructor" }, "summon", "omarchy.osd"), false)
+  check("a call target must be a fixed string", M.mayCall(clone, "summon", { toString() { return "omarchy.osd" } }), false)
 }
 
 console.log("== dragging between the bar and the folder")

@@ -21,6 +21,6 @@ cp -- "$repo/tests/scope.qml" "$config/shell.qml"
 ln -s -- "$omarchy/shell/Commons" "$config/Commons"
 ln -s -- "$omarchy/shell/Ui" "$config/Ui"
 
-log=$(QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software timeout 60 qs --no-color -p "$config/shell.qml" 2>&1) || true
+log=$(QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software timeout 60 qs --no-color -p "$config/shell.qml" 2>&1) || { echo "scope: Quickshell failed" >&2; exit 1; }
 grep -E '^ *ERROR|SCOPE' <<<"$log" || true
 grep -q 'SCOPE passed=[1-9][0-9]* failed=0$' <<<"$log" || { echo "scope: failed" >&2; exit 1; }

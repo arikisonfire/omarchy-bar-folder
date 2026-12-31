@@ -455,24 +455,25 @@ Panel {
     Qt.callLater(root.syncServices)
   }
   Component.onCompleted: {
+    reservation.running = true
     resolveWidgets()
     slotScan.restart()
   }
   Component.onDestruction: {
     root.attachService(null)
     root.watchedSlots.forEach(root.unwatchSlot)
+    if (root.recoveryName) Quickshell.execDetached([root.layoutScript, "discard", root.recoveryName])
   }
 
   // ---- layout changes -----------------------------------------------------
 
   // Runs layout.sh. `entry` is what moves, as JSON: the dragged bar entry, the
-  // dragged tile or the folder's own entry. `more` holds further variables for
-  // its environment.
+  // dragged tile. The folder itself travels by file instead.
+  readonly property string layoutScript: String(Qt.resolvedUrl("layout.sh")).replace(/^file:\/\//, "")
   function runLayout(args, entry, more) {
     // Detached with a short delay: the bar applies its own drop (and may
     // rebuild this widget) first, and the edit must survive that rebuild.
-    var script = String(Qt.resolvedUrl("layout.sh")).replace(/^file:\/\//, "")
-    var command = ["sh", "-c", "sleep 0.35; exec \"$0\" \"$@\"", script].concat(args)
+    var command = ["sh", "-c", "sleep 0.35; exec \"$0\" \"$@\"", root.layoutScript].concat(args)
     if (entry === undefined) {
       Quickshell.execDetached(command)
       return
@@ -481,9 +482,8 @@ Panel {
     // accounts can read a process's arguments in /proc, not its environment.
     var environment = FolderModel.entryEnvironment(entry)
     if (environment) Quickshell.execDetached({ command: command, environment: Object.assign(environment, more) })
-    else Quickshell.execDetached(["notify-send", "-a", "Bar Folder", "Bar Folder", args[0] === "put-back"
-      ? "The folder left the bar, but its icons could not be put back: their settings are too large."
-      : "Could not change the bar layout: the settings to move are too large."])
+    else Quickshell.execDetached(["notify-send", "-a", "Bar Folder", "Bar Folder",
+      "Could not change the bar layout: the settings to move are too large."])
   }
 
   // ---- bar icon -> folder ---------------------------------------------------
@@ -607,10 +607,7 @@ Panel {
   }
 
   function slotDragChanged(slot) {
-    if (slot === root.ownSlot()) {
-      if (slot.dragSource !== true && slot.removalPending === true) root.putWidgetsBack(slot)
-      return
-    }
+    if (slot === root.ownSlot()) return
     if (slot.dragSource === true) {
       root.startBarDrag(slot)
       return
@@ -693,19 +690,111 @@ Panel {
   }
 
   // ---- the folder icon off the bar --------------------------------------------
-  // Pulling the folder icon off the bar removes the folder's entry, and with
-  // it every widget inside. The bar does that when its animation has played,
-  // and this widget is gone then, so layout.sh waits for it and puts the
-  // widgets where the folder was.
+  // Prepare an empty 0600 file ahead of time. A new file made by FileView
+  // alone could be world readable. Each instance has its own reservation.
+  property string recoveryName: ""
+  property bool recoveryWritten: false
+  readonly property string recoveryDir: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state")
+    + "/omarchy/bar-folder/"
+  Process {
+    id: reservation
+    command: [root.layoutScript, "reserve"]
+    stdout: StdioCollector { id: reserved; waitForEnd: true }
+    onExited: function(code, status) {
+      var name = reserved.text.trim()
+      if (code === 0 && status === 0 && /^entry-[A-Za-z0-9]{12}\.json$/.test(name)) root.recoveryName = name
+    }
+  }
+  FileView {
+    id: recovery
+    preload: false
+    printErrors: false
+    blockWrites: true
+    atomicWrites: true
+    property bool wrote: false
+    onSaved: recovery.wrote = true
+    onSaveFailed: recovery.wrote = false
+  }
+  FileView {
+    id: verify
+    preload: false
+    printErrors: false
+    blockAllReads: true
+    function matches(path, text) {
+      verify.path = ""
+      verify.path = path
+      return verify.text() === text && verify.loaded
+    }
+  }
+
+  function keepFolder(slot) {
+    if (!root.recoveryName || !slot.entry || slot.entry.id !== root.moduleName) return false
+    var path = root.recoveryDir + root.recoveryName
+    if (!verify.matches(path, "")) return false
+    var text = JSON.stringify(FolderModel.entryWithTiles(slot.entry, root.folderItems, root.saves))
+    recovery.path = path
+    recovery.wrote = false
+    recovery.setText(text)
+    root.recoveryWritten = recovery.wrote && verify.matches(path, text)
+    return root.recoveryWritten
+  }
+
+  // In ModuleSlot.onReleased the pointer drops `dragging` *before* the bar
+  // decides whether to remove the slot. There is still time to cancel, even
+  // with no animation. Watch our own slot directly, not after the slot scan.
+  Connections {
+    readonly property var pointer: root.slotPointer(root.ownSlot())
+    target: pointer
+    function onDraggingChanged() {
+      var slot = root.ownSlot()
+      if (!slot || !slot.dragSource || pointer.dragging) return
+      try {
+        if (root.keepFolder(slot)) return
+      } catch (e) {
+        // Never log a setting or try to drag without a complete copy.
+      }
+      // Do not keep retrying an occupied or otherwise unusable file. Only
+      // discard empty reservations; a write may have succeeded after all.
+      pointer.canceled()
+      if (root.recoveryName) Quickshell.execDetached([root.layoutScript, "discard", root.recoveryName])
+      root.recoveryName = ""
+      Quickshell.execDetached(["notify-send", "-a", "Bar Folder", "Bar Folder",
+        "Drag canceled: could not save a private copy. See Recovery in the Bar Folder README."])
+    }
+  }
+  Connections {
+    readonly property var slot: root.ownSlot()
+    target: slot
+    function onDragSourceChanged() {
+      if (slot.dragSource) {
+        if (!root.recoveryName && !reservation.running) reservation.running = true
+        return
+      }
+      if (slot.removalPending) root.putWidgetsBack(slot)
+      else if (root.recoveryWritten) recovery.setText("") // just a move
+      root.recoveryWritten = false
+    }
+  }
+
   function putWidgetsBack(slot) {
+    // Do not rely on the animation, or on a particular pointer for the copy.
+    if (!root.recoveryWritten && !root.keepFolder(slot)) {
+      Quickshell.execDetached(["notify-send", "-a", "Bar Folder", "Bar Folder", "Could not save the folder before removal."])
+      return
+    }
+    var name = root.recoveryName
+    root.recoveryName = "" // never reuse a removal copy, even if restore fails
     var hasWidgets = root.folderItems.some(function(item) { return item.id !== "" && item.id.indexOf("builtin.") !== 0 })
     if (!hasWidgets) return
     var region = String(slot.region || "")
     var nth = root.slotPlace(slot, function(other) { return String(other.moduleName || "") === root.moduleName })
     var place = FolderModel.entryPlace(root.bar ? root.bar.layoutConfig : null, region, root.moduleName, nth)
-    if (place.index < 0) return
-    var entry = FolderModel.entryWithTiles(root.moduleName, root.folderItems, root.widgetSettings, root.saves)
-    root.runLayout(["put-back", region, String(place.index), String(place.count)], JSON.stringify(entry))
+    if (place.index < 0) {
+      Quickshell.execDetached(["notify-send", "-a", "Bar Folder", "Bar Folder",
+        "Could not find the folder's position. See Recovery in the Bar Folder README."])
+      return
+    }
+    root.runLayout(["put-back", region, String(place.index), String(place.count), name])
   }
 
   // ---- places on the bar --------------------------------------------------------
@@ -1193,21 +1282,8 @@ Panel {
 
       delegate: HostedWidget {
         id: hosted
-        // What it is built from, as JSON (FolderModel.hostSpecs).
-        required property string modelData
-        readonly property var spec: JSON.parse(modelData)
         anchors.fill: parent
-        widgetKey: spec.key
-        widgetId: spec.id
-        pluginId: spec.pluginId
         folderService: root.folderService
-        source: spec.url
-        builtin: spec.builtin
-        firstParty: spec.firstParty
-        clonedFrom: spec.clonedFrom
-        ownPanel: spec.loader
-        barOnly: spec.barOnly
-        folderId: root.moduleName
         barConfigJson: root.barConfigJson
         realBar: root.bar
         showing: root.opened

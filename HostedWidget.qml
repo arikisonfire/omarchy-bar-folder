@@ -18,25 +18,28 @@ import "lib/FolderModel.js" as FolderModel
 Item {
   id: root
 
-  required property string widgetId
+  // One delegate per hostSpecs string. Pin the spec before loading the
+  // widget: neither an edit to modelData nor a write through parent can
+  // switch its service, tile key or privileges while it runs.
+  required property string modelData
+  readonly property var readSpec: FolderModel.pinHost()
+  readonly property var identity: readSpec(modelData)
+  readonly property string widgetId: identity.id || ""
   // The folder tile this widget stands for. Bar Folder hands it the settings
   // stored under that key and saves what it persists there, never by position.
-  required property string widgetKey
+  readonly property string widgetKey: identity.key || ""
   // The plugin that implements the widget; differs from widgetId when an
   // enabled local clone stands in for a built-in.
-  property string pluginId: widgetId
-  property url source: ""
-  property bool builtin: false
+  readonly property string pluginId: identity.pluginId || widgetId
+  readonly property url source: identity.url || ""
+  readonly property bool builtin: identity.builtin === true
   // What the lookup says about that plugin: whether it comes with Omarchy,
   // the built-in it is a clone of, whether it has a panel, overlay or menu
   // besides its widget, and whether it works only on the bar.
-  property bool firstParty: false
-  property string clonedFrom: ""
-  property bool ownPanel: false
-  property bool barOnly: false
-  readonly property var identity: ({
-    id: root.widgetId, pluginId: root.pluginId, firstParty: root.firstParty, clonedFrom: root.clonedFrom
-  })
+  readonly property bool firstParty: identity.firstParty === true
+  readonly property string clonedFrom: identity.clonedFrom || ""
+  readonly property bool ownPanel: identity.loader === true
+  readonly property bool barOnly: identity.barOnly === true
   // The folder's own bar facade; popout coordination goes through it so
   // opening a hosted popup closes the folder panel and vice versa.
   property var realBar: null
@@ -47,7 +50,7 @@ Item {
   property var folderService: null
   // The id of Bar Folder's own entry on the bar, and the bar's configuration
   // (FolderModel.barConfigJson).
-  property string folderId: ""
+  readonly property string folderId: "io.github.arikisonfire.bar-folder"
   property string barConfigJson: ""
 
   signal settingsPersisted(string widgetId, var settings)
@@ -474,13 +477,13 @@ Item {
   QtObject {
     id: hostBarState
 
-    readonly property var real: root.realBar && root.realBar.shell ? root.realBar.shell.bar : null
     readonly property bool barHidden: hostBar.barHidden
     readonly property int barSize: hostBar.barSize
     readonly property string fontFamily: hostBar.fontFamily
     readonly property string position: hostBar.position
     // The bar's thickness on one screen, which a notch can make larger.
     function barSizeFor(screenName) {
+      var real = root.realBar && root.realBar.shell ? root.realBar.shell.bar : null
       return real && typeof real.barSizeFor === "function" ? real.barSizeFor(String(screenName || "")) : barSize
     }
   }
@@ -515,7 +518,7 @@ Item {
     // The real bar's targets, so a click on the bar while a hosted popup is
     // open reaches the folder icon instead of the hidden widget.
     readonly property var clickTargets: root.realBar ? root.realBar.clickTargets : []
-    readonly property var layoutConfig: root.realBar ? root.realBar.layoutConfig : ({})
+    readonly property var layoutConfig: hostShell.barConfig.layout || ({})
 
     function showTooltip(target, text) { }
     function hideTooltip(target) { }

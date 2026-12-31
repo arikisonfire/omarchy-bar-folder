@@ -9,7 +9,9 @@
 #   layout.sh reorder <id> <index> [--from <i>] [--entry-env]  move a tile inside the folder
 #   layout.sh settings <id> --from <i>                         save a tile's inline settings (JSON on stdin, see below)
 #   layout.sh release-all                                      put every widget back on the bar (before uninstalling)
-#   layout.sh put-back <section> <index> <count>               the folder icon was pulled off the bar: put its widgets there
+#   layout.sh reserve                                         prepare a private, empty recovery file
+#   layout.sh discard <name>                                  remove an unused (empty) file
+#   layout.sh put-back <section> <index> <count> [name]        restore widgets after the folder leaves the bar
 #
 # The folder entry lists its tiles in `widgets`. A plain id is a widget whose
 # inline bar settings live in widgetSettings[id], as in earlier versions. A
@@ -36,8 +38,9 @@
 #   - With $BAR_FOLDER_HIDING, `release` shows a notification that the widget is
 #     on the bar but hides itself there at the moment. The variable holds the
 #     name of its plugin.
-#   - `put-back` waits until the bar has dropped the folder's entry, which
-#     $BAR_FOLDER_ENTRY holds as it was, and then puts the widgets inside where
+#   - `put-back` gets the complete folder entry from the private file named by
+#     `reserve` (older versions sent a subset via $BAR_FOLDER_ENTRY). It waits
+#     for the bar to drop the entry, then puts the widgets inside where
 #     the folder was. <count> is how many folders the bar held before: while it
 #     still holds that many, nothing is changed.
 #   - A custom module of the bar (an entry with `type`, `exec` or `source`) is
@@ -60,8 +63,8 @@
 #
 # Inline bar settings travel along both ways. Built-in tiles (builtin.*) have
 # no bar widget, so releasing one just removes it. Entries of the bar that were
-# not dragged stay as they are, also when they equal the one that moves. Nothing
-# here runs unless the user drags something or confirms first-run setup, or a
+# not dragged stay as they are, also when they equal the one that moves. No
+# layout edit runs unless the user drags something or confirms setup, or a
 # widget inside the folder saves its settings. A failed command leaves
 # shell.json as it was, logs why to the user journal (journalctl --user -t
 # bar-folder) and shows a notification. Only the first folder entry of the bar
@@ -238,10 +241,34 @@ read_settings() {
   ' >/dev/null 2>&1 || fail "the saved settings of $id are not valid"
 }
 
-# $BAR_FOLDER_ENTRY as put-back gets it: the folder's own entry.
+# Reserve an empty file before a drag. FileView keeps an existing file's
+# mode, but would create a new file with the shell's (often public) umask.
+state=${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/bar-folder
+private_dir() {
+  [[ $state == /* && -d $state && ! -L $state && -O $state && $(stat -c %a -- "$state") == 700 ]]
+}
+private_file() {
+  [[ $1 =~ ^entry-[a-zA-Z0-9]{12}\.json$ ]] && private_dir || return 1
+  local file=$state/$1
+  [[ -f $file && ! -L $file && -O $file && $(stat -c %a:%h -- "$file") == 600:1 ]]
+}
+reserve() {
+  local file
+  umask 077
+  [[ $state == /* ]] || exit 1
+  mkdir -p -- "$state"
+  private_dir || exit 1
+  cd -- "$state"
+  file=$(mktemp -- entry-XXXXXXXXXXXX.json)
+  printf '%s\n' "$file"
+}
+
+# Read a private copy directly. The environment is only for older callers.
+folder_data() {
+  if [[ -n $ticket ]]; then cat <"$state/$ticket"; else printf '%s' "$sent"; fi
+}
 check_sent_folder() {
-  [[ -n $sent ]] || fail "no folder entry in BAR_FOLDER_ENTRY"
-  printf '%s' "$sent" | jq -n -e --arg folder "$FOLDER_ID" '
+  folder_data | jq -n -e --arg folder "$FOLDER_ID" '
     [inputs] | length == 1 and (.[0] | type == "object" and .id == $folder)
   ' >/dev/null 2>&1 || fail "the sent entry is not the folder's"
 }
@@ -325,7 +352,11 @@ main() {
   fi
 
   if [[ $command == put-back ]]; then
-    (($# == 3)) || fail "usage: put-back <section> <index> <count> (the folder's entry in BAR_FOLDER_ENTRY)"
+    (($# == 3 || $# == 4)) || fail "usage: put-back <section> <index> <count> [name]"
+    local ticket=${4:-}
+    if (($# == 4)); then
+      private_file "$ticket" 2>/dev/null || fail "invalid recovery file"
+    fi
     section=$1
     index=$2
     count=$3
@@ -439,13 +470,15 @@ main() {
 
     put-back)
       commit "$NORMALIZE | $HELPERS
-        \$sent[0] as \$host
+        if (\$sent | length) != 1 or (\$sent[0] | type) != \"object\" or \$sent[0].id != \$folder
+          then stop(\"invalid recovery data\") else . end
+        | \$sent[0] as \$host
         | if folder_count >= \$count then stop(\"the folder is on the bar again\") else . end
         | .bar.layout[\$section] = (.bar.layout[\$section] // []
             | if type == \"array\" then .[:\$index] + bar_entries_of(\$host) + .[\$index:]
               else stop(\"the bar section \(\$section) is no list\") end)
       " --arg folder "$FOLDER_ID" --arg section "$section" --argjson index "$index" --argjson count "$count" \
-        --slurpfile sent <(printf '%s' "$sent")
+        --slurpfile sent <(folder_data)
       ;;
 
     reorder)
@@ -512,7 +545,7 @@ notice() {
     return
   fi
   if [[ $command == put-back ]]; then
-    echo "The folder left the bar, but its icons could not be put back. Which ones, and why: journalctl --user -t bar-folder"
+    echo "The folder left the bar, but its icons could not be put back. See Recovery in the Bar Folder README."
     return
   fi
   case $command in
@@ -525,14 +558,6 @@ notice() {
     *) what="change the bar layout" ;;
   esac
   echo "Could not $what. Nothing was changed. Details: journalctl --user -t bar-folder"
-}
-
-# The folder is gone, and nothing else names the icons that were inside.
-name_lost_icons() {
-  local ids
-  ids=$(printf '%s' "$sent" | jq -r '[.widgets[]? | if type == "object" then .id else . end | strings] | join(", ")' \
-    2>/dev/null) || return 0
-  echo "${0##*/}: was inside: $ids" >&2
 }
 
 # The journal may be read by other accounts (the groups adm, wheel and
@@ -565,6 +590,17 @@ notify() {
 command=${1:-}
 shift || true
 
+# No shell.json access or diagnostics containing state paths. The widget
+# handles a missing reservation before the bar can remove the folder.
+case $command in
+  reserve) (($# == 0)) || exit 1; reserve 2>/dev/null; exit 0 ;;
+  discard)
+    (($# == 1)) && private_file "$1" && [[ ! -s $state/$1 ]] || exit 1
+    rm -- "$state/$1" 2>/dev/null
+    exit 0
+    ;;
+esac
+
 # Not as part of an `||` list or a condition: bash ignores `set -e` in all of
 # main there, and a change that could not be written would pass for done.
 set +e
@@ -577,7 +613,6 @@ set -e
 
 # A change that no longer applies was left out on purpose.
 if ((status != 0 && status != LEFT_OUT)); then
-  if [[ $command == put-back ]]; then name_lost_icons 2> >(log_errors); fi
   notify "Bar Folder" "$(notice "${1:-}")"
 # The folder had a tile for it, and the bar shows nothing for now.
 elif [[ $status == 0 && $command == release && -n $hiding ]]; then
