@@ -4,6 +4,7 @@ import Quickshell
 import Quickshell.Hyprland
 import qs.Commons as Commons
 import "lib/FolderModel.js" as FolderModel
+import "lib/Apart.js" as Apart
 
 // Runs what the plugins inside the folder have besides their widget.
 //
@@ -26,7 +27,8 @@ Item {
   // pluginId -> what runs here for it (FolderModel.hostedPlugins), from the
   // latest sync.
   property var wanted: ({})
-  // pluginId -> what it sees as `shell`: one object for all its parts.
+  // pluginId -> who it is, and in `api` what it sees as `shell`: one object for
+  // all its parts.
   property var facades: ({})
   // pluginId -> { url, instance }. Reassigned on every change so the hosted
   // widgets' `serviceFor` bindings re-evaluate.
@@ -98,6 +100,9 @@ Item {
     }
     return null
   }
+  // The shell's view of the bar for this plugin. The hosted ones get its values
+  // only, not the object, which they would share.
+  readonly property var barState: root.shell ? root.shell.bar : null
   readonly property string barConfigJson: FolderModel.barConfigJson(root.shell ? root.shell.barConfig : null, root.layout)
   onBarConfigJsonChanged: syncDelay.restart()
 
@@ -141,6 +146,7 @@ Item {
   function dropFacade(id) {
     var facade = root.facades[id]
     root.facades = root.without(root.facades, id)
+    if (facade) facade.active = false
     root.safeDestroy(facade)
   }
 
@@ -149,14 +155,14 @@ Item {
   function equip(item, id) {
     var facade = root.facades[id] || null
     if ("omarchyPath" in item) item.omarchyPath = root.omarchyPath
-    if ("shell" in item) item.shell = facade
-    if ("manifest" in item) item.manifest = facade && facade.manifest ? JSON.parse(JSON.stringify(facade.manifest)) : null
-    if ("barWidgetRegistry" in item) item.barWidgetRegistry = facade ? facade._widgetCatalog : null
-    if ("pluginRegistry" in item) item.pluginRegistry = facade ? facade._ownRegistry : null
+    if ("shell" in item) item.shell = facade ? facade.api : null
+    if ("manifest" in item) item.manifest = facade ? FolderModel.copy(facade.manifest) : null
+    if ("barWidgetRegistry" in item) item.barWidgetRegistry = facade ? facade.widgetCatalog : null
+    if ("pluginRegistry" in item) item.pluginRegistry = facade ? facade.registry : null
   }
 
   function start(id, url) {
-    var component = Qt.createComponent(url, Component.PreferSynchronous)
+    var component = Apart.component(url, Component.PreferSynchronous)
     function finalize() {
       if (component.status === Component.Loading) return
       // Skip when the plugin left the folder while its component was loading.
@@ -291,22 +297,32 @@ Item {
       id: panelEntry
       required property string modelData
       readonly property var spec: JSON.parse(modelData)
+      readonly property bool wanted: spec.keepLoaded || root.openPanels[spec.pluginId] === true
+      property Loader loader: null
 
-      property Loader loader: Loader {
-        id: panelLoader
-        source: panelEntry.spec.url
-        active: panelEntry.spec.keepLoaded || root.openPanels[panelEntry.spec.pluginId] === true
-        asynchronous: true
-        onLoaded: root.panelLoaded(panelEntry.spec.pluginId, panelLoader)
-        onStatusChanged: {
-          if (status !== Loader.Error) return
-          console.warn("Bar Folder: the panel of " + panelEntry.spec.pluginId + " failed to load")
-          root.callPanel(panelEntry.spec.pluginId, "hide")
-        }
-        Component.onDestruction: {
-          var id = panelEntry.spec.pluginId
-          if (root && root.panelLoaders[id] === panelLoader) root.panelLoaders = root.without(root.panelLoaders, id)
-        }
+      // The loader comes from a file of its own, set apart like the services:
+      // what it loads sees every name of the file the loader is written in.
+      Component.onCompleted: {
+        var id = panelEntry.spec.pluginId
+        var made = Apart.component(Qt.resolvedUrl("PanelLoader.qml"), Component.PreferSynchronous).createObject(null)
+        panelEntry.loader = made
+        made.loaded.connect(function() { root.panelLoaded(id, made) })
+        made.statusChanged.connect(function() {
+          if (made.status !== Loader.Error) return
+          console.warn("Bar Folder: the panel of " + id + " failed to load")
+          root.callPanel(id, "hide")
+        })
+        made.active = Qt.binding(function() { return panelEntry.wanted })
+        made.source = panelEntry.spec.url
+      }
+      // It has no parent either, so it goes with its entry here.
+      Component.onDestruction: {
+        var id = panelEntry.spec.pluginId
+        var made = panelEntry.loader
+        if (root && root.panelLoaders[id] === made) root.panelLoaders = root.without(root.panelLoaders, id)
+        if (!made || typeof made.destroy !== "function") return
+        made.active = false
+        made.destroy()
       }
     }
   }
@@ -339,9 +355,12 @@ Item {
     for (var known in root.facades) root.safeDestroy(root.facades[known])
   }
 
-  // What a hosted service or panel sees as `shell`: scoped to its own plugin,
-  // like the shell's own per-plugin API. Its calls for itself stay here, those
-  // for other plugins go as far as the shell would let them
+  // Who a hosted plugin is, and what its service and panel are given: `api` as
+  // their `shell`, scoped to their own plugin like the shell's own per-plugin
+  // API, and the two registries. These three name the object around them by its
+  // id, which no property of theirs leads to. So a plugin can neither reach nor
+  // change what every check and every action here goes by. Its calls for itself
+  // stay here, those for other plugins go as far as the shell would let them
   // (FolderModel.mayCall).
   Component {
     id: facadeComponent
@@ -352,54 +371,18 @@ Item {
       property string widgetId: ""
       property string clonedFrom: ""
       property var manifest: null
+      // Off once the plugin has left the folder. Its parts still run then,
+      // until they are deleted.
+      property bool active: true
       readonly property var identity: ({ id: widgetId, pluginId: pluginId, firstParty: false, clonedFrom: clonedFrom })
-      readonly property var appLibrary: null
-      readonly property var bar: QtObject {
-        readonly property var real: root && root.shell ? root.shell.bar : null
-        readonly property bool barHidden: !!real && real.barHidden === true
-        readonly property int barSize: real ? real.barSize : 0
-        readonly property string fontFamily: real ? real.fontFamily : ""
-        readonly property string position: real ? real.position : "top"
-        function barSizeFor(screenName) {
-          return real && typeof real.barSizeFor === "function" ? real.barSizeFor(String(screenName || "")) : barSize
-        }
-      }
-      readonly property var barConfig: root ? FolderModel.barConfigFor(root.barConfigJson, root.folderId, widgetId, pluginId) : ({})
-      readonly property var idleConfig: ({})
-      readonly property bool sessionLocked: false
 
-      // The registries the shell injects besides: a view of the plugin itself,
-      // and an empty catalogue of widgets, which only a whole bar needs.
-      readonly property var _ownRegistry: QtObject {
-        readonly property string pluginId: facade.pluginId
-        readonly property var manifest: facade.manifest
-        readonly property bool enabled: true
-        readonly property var installedPlugins: {
-          var own = ({})
-          if (manifest) own[pluginId] = manifest
-          return own
-        }
-        function isEnabled(id) { return String(id || "") === pluginId }
-        function resolveEnabledId(id) { return String(id || "") === pluginId ? pluginId : "" }
-        function entryPointUrl(candidate, kind) {
-          return candidate && String(candidate.id || "") === pluginId ? FolderModel.entryPointUrl(manifest, kind) : ""
-        }
-      }
-      readonly property var _widgetCatalog: QtObject {
-        readonly property var widgets: ({})
-        readonly property int revision: 0
-        function metadataFor(id) { return null }
-        function availableIds() { return [] }
-        function has(id) { return false }
-      }
-
-      function owns(id) { return FolderModel.isSelf(identity, id) }
+      function owns(id) { return active && FolderModel.isSelf(identity, id) }
       function ownCall(method, payloadJson) { return !!root && root.callOwn(pluginId, method, payloadJson) }
       // A call for another plugin goes to the shell's IPC registry in this
       // process, so its payload never becomes a process argument that other
       // local accounts could read in /proc (see HostedWidget.execShell).
       function shellCall(method, id, payloadJson) {
-        if (!FolderModel.mayCall(identity, method, id)) return false
+        if (!active || !FolderModel.mayCall(identity, method, id)) return false
         var target = String(id || "")
         var args = [target]
         if (method !== "hide") args.push(payloadJson === undefined || payloadJson === null || payloadJson === "" ? "{}" : String(payloadJson))
@@ -412,17 +395,61 @@ Item {
         return true
       }
 
-      function serviceFor(id) { return owns(id) && root ? root.serviceFor(pluginId) : null }
-      function firstPartyServiceFor(id) { return serviceFor(id) }
-      function pluginShellForBarEntry(ownerId, moduleName) { return null }
-      function summon(id, payloadJson) { return owns(id) ? ownCall("summon", payloadJson) : shellCall("summon", id, payloadJson) }
-      function hide(id) { return owns(id) ? ownCall("hide") : shellCall("hide", id) }
-      function toggle(id, payloadJson) { return owns(id) ? ownCall("toggle", payloadJson) : shellCall("toggle", id, payloadJson) }
-      function isPluginOpen(id) { return owns(id) && !!root && root.ownOpen(pluginId) }
-      function updateEntryInline(id, settings) {
-        return owns(id) && !!root && root.folders.some(function(folder) { return !!folder && folder.saveHosted(pluginId, settings) })
+      readonly property var api: QtObject {
+        readonly property string pluginId: facade.pluginId
+        readonly property var manifest: FolderModel.copy(facade.manifest)
+        readonly property var appLibrary: null
+        readonly property var bar: QtObject {
+          readonly property bool barHidden: !!root && !!root.barState && root.barState.barHidden === true
+          readonly property int barSize: root && root.barState ? root.barState.barSize : 0
+          readonly property string fontFamily: root && root.barState ? root.barState.fontFamily : ""
+          readonly property string position: root && root.barState ? root.barState.position : "top"
+          function barSizeFor(screenName) {
+            return root && root.barState && typeof root.barState.barSizeFor === "function"
+              ? root.barState.barSizeFor(String(screenName || "")) : barSize
+          }
+        }
+        readonly property var barConfig: root ? FolderModel.barConfigFor(root.barConfigJson, root.folderId, facade.widgetId, facade.pluginId) : ({})
+        readonly property var idleConfig: ({})
+        readonly property bool sessionLocked: false
+
+        function serviceFor(id) { return facade.owns(id) && root ? root.serviceFor(facade.pluginId) : null }
+        function firstPartyServiceFor(id) { return serviceFor(id) }
+        function pluginShellForBarEntry(ownerId, moduleName) { return null }
+        function summon(id, payloadJson) { return facade.owns(id) ? facade.ownCall("summon", payloadJson) : facade.shellCall("summon", id, payloadJson) }
+        function hide(id) { return facade.owns(id) ? facade.ownCall("hide") : facade.shellCall("hide", id) }
+        function toggle(id, payloadJson) { return facade.owns(id) ? facade.ownCall("toggle", payloadJson) : facade.shellCall("toggle", id, payloadJson) }
+        function isPluginOpen(id) { return facade.owns(id) && !!root && root.ownOpen(facade.pluginId) }
+        function updateEntryInline(id, settings) {
+          return facade.owns(id) && !!root && root.folders.some(function(folder) { return !!folder && folder.saveHosted(facade.pluginId, settings) })
+        }
+        function mutateShellConfig(mutator) { return false }
       }
-      function mutateShellConfig(mutator) { return false }
+
+      // The registries the shell injects besides: a view of the plugin itself,
+      // and an empty catalogue of widgets, which only a whole bar needs.
+      readonly property var registry: QtObject {
+        readonly property string pluginId: facade.pluginId
+        readonly property var manifest: FolderModel.copy(facade.manifest)
+        readonly property bool enabled: true
+        readonly property var installedPlugins: {
+          var own = ({})
+          if (manifest) own[pluginId] = manifest
+          return own
+        }
+        function isEnabled(id) { return String(id || "") === pluginId }
+        function resolveEnabledId(id) { return String(id || "") === pluginId ? pluginId : "" }
+        function entryPointUrl(candidate, kind) {
+          return candidate && String(candidate.id || "") === pluginId ? FolderModel.entryPointUrl(facade.manifest, kind) : ""
+        }
+      }
+      readonly property var widgetCatalog: QtObject {
+        readonly property var widgets: ({})
+        readonly property int revision: 0
+        function metadataFor(id) { return null }
+        function availableIds() { return [] }
+        function has(id) { return false }
+      }
     }
   }
 }
