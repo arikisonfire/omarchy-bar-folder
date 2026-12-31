@@ -810,10 +810,27 @@ if [[ -n $ticket && -f $state/$ticket ]]; then
   check "folder-only fields are still recoverable" "$(sha256sum <"$state/$ticket")" "$backup"
   check "no label or setting leaked" "$(leaked)" 0
 fi
+# What a new folder below $1/omarchy gets from it: its mode and that of the file.
+modes_below() {
+  local file
+  file=$(XDG_STATE_HOME=$1 "$LAYOUT" reserve) || { echo refused; return; }
+  echo "$(stat -c %a "$1/omarchy/bar-folder")/$(stat -c %a "$1/omarchy/bar-folder/$file")"
+}
+mkdir -p "$T/setgid-state/omarchy" "$T/acl-state/omarchy"
+chmod g+s "$T/setgid-state/omarchy"
+check "an inherited setgid bit does not matter" "$(modes_below "$T/setgid-state")" 2700/600
+if setfacl -d -m u::rwx,g::rx,o::rx "$T/acl-state/omarchy" 2>/dev/null; then
+  check "private below a folder with a default ACL" "$(modes_below "$T/acl-state")" 700/600
+else
+  echo "skip private below a folder with a default ACL (needs setfacl)"
+fi
 bad_state=$T/wrong-state
 mkdir -p "$bad_state/omarchy/bar-folder"
 XDG_STATE_HOME=$bad_state run reserve
 check "an existing nonprivate folder is refused" "$(refused $?)" yes
+chmod 2770 "$bad_state/omarchy/bar-folder"
+XDG_STATE_HOME=$bad_state run reserve
+check "one shared with a group is refused" "$(refused $?)" yes
 XDG_STATE_HOME=relative run reserve
 check "a relative state path is refused" "$(refused $?)" yes
 

@@ -245,7 +245,8 @@ read_settings() {
 # mode, but would create a new file with the shell's (often public) umask.
 state=${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/bar-folder
 private_dir() {
-  [[ $state == /* && -d $state && ! -L $state && -O $state && $(stat -c %a -- "$state") == 700 ]]
+  # A setgid or sticky bit, often inherited, gives nobody else access.
+  [[ $state == /* && -d $state && ! -L $state && -O $state && $(stat -c %a -- "$state") =~ ^[0-7]?700$ ]]
 }
 private_file() {
   [[ $1 =~ ^entry-[a-zA-Z0-9]{12}\.json$ ]] && private_dir || return 1
@@ -256,7 +257,8 @@ reserve() {
   local file
   umask 077
   [[ $state == /* ]] || exit 1
-  mkdir -p -- "$state"
+  # Below a folder with a default ACL the umask does not count, -m does.
+  mkdir -p -m 700 -- "$state"
   private_dir || exit 1
   cd -- "$state"
   file=$(mktemp -- entry-XXXXXXXXXXXX.json)
