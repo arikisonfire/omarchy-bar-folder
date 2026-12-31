@@ -217,6 +217,9 @@ Item {
   // Panels whose close() runs right now. Many of them ask their shell to hide
   // them from there.
   property var closing: ({})
+  // pluginId -> the entry below whose Loader could not be made or failed for
+  // good: its panel opens no more until the plugin gets a new one.
+  property var brokenPanels: ({})
 
   function hasPanel(id) {
     return !!root.wanted[id] && root.wanted[id].panelUrl !== ""
@@ -258,6 +261,7 @@ Item {
     if (!root.hasPanel(id)) return false
     var action = method === "toggle" ? (root.panelOpen(id) ? "hide" : "summon") : method
     if (action === "summon") {
+      if (root.brokenPanels[id]) return false
       root.openPanels = root.withEntry(root.openPanels, id, true)
       root.payloads = root.withEntry(root.payloads, id, (root.payloads[id] || []).concat([String(payload || "")]))
       root.deliver(id)
@@ -300,17 +304,33 @@ Item {
       readonly property bool wanted: spec.keepLoaded || root.openPanels[spec.pluginId] === true
       property Loader loader: null
 
+      // Nothing will open what waits for this panel. The next `summon` loads it
+      // once more, unless it stays loaded or has no Loader at all.
+      function giveUp() {
+        var id = panelEntry.spec.pluginId
+        if (panelEntry.spec.keepLoaded || !panelEntry.loader) root.brokenPanels[id] = panelEntry
+        root.forgetPanel(id)
+      }
+
       // The loader comes from a file of its own, set apart like the services:
       // what it loads sees every name of the file the loader is written in.
       Component.onCompleted: {
         var id = panelEntry.spec.pluginId
-        var made = Apart.component(Qt.resolvedUrl("PanelLoader.qml"), Component.PreferSynchronous).createObject(null)
+        var component = Apart.component(Qt.resolvedUrl("PanelLoader.qml"), Component.PreferSynchronous)
+        var made = component.status === Component.Ready ? component.createObject(null) : null
+        if (!made) {
+          console.warn("Bar Folder: could not make a loader for the panel of " + id + ": " + component.errorString())
+          panelEntry.giveUp()
+          return
+        }
+        delete root.brokenPanels[id]
         panelEntry.loader = made
         made.loaded.connect(function() { root.panelLoaded(id, made) })
         made.statusChanged.connect(function() {
           if (made.status !== Loader.Error) return
           console.warn("Bar Folder: the panel of " + id + " failed to load")
-          root.callPanel(id, "hide")
+          // Later, since a missing file fails while `wanted` is still changing.
+          Qt.callLater(panelEntry.giveUp)
         })
         made.active = Qt.binding(function() { return panelEntry.wanted })
         made.source = panelEntry.spec.url
@@ -320,6 +340,7 @@ Item {
         var id = panelEntry.spec.pluginId
         var made = panelEntry.loader
         if (root && root.panelLoaders[id] === made) root.panelLoaders = root.without(root.panelLoaders, id)
+        if (root && root.brokenPanels[id] === panelEntry) delete root.brokenPanels[id]
         if (!made || typeof made.destroy !== "function") return
         made.active = false
         made.destroy()
